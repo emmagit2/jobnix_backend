@@ -1,4 +1,4 @@
-// controllers/recruiterHub.controller.js
+ // controllers/recruiterHub.controller.js
 //
 // The email-scoped, cross-job dashboard (/recruiter-hub). Two halves:
 //
@@ -33,6 +33,22 @@ import { fetchJobsWithCounts } from "../lib/recruiterHubQueries.js";
 import { recruiterHubAccessCodeEmail } from "../lib/emailTemplates.js";
 
 const CODE_TTL_MINUTES = 10;
+const MAX_ACTIVE_CODES = 3; // per email, within the code lifetime
+
+// Saved recruiter emails may contain capitals or stray spaces
+const sameEmail = (a, b) =>
+  String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+
+// cv_url can be written from the browser: only pass on a file in the applicant's own folder
+const withSafeCv = (application) => {
+  const details = application.profiles?.user_profiles;
+  for (const p of [details].flat().filter(Boolean)) {
+    const ok = typeof p.cv_url === "string" &&
+      p.cv_url.startsWith(`${application.applicant_id}/`) && !p.cv_url.includes("..");
+    if (!ok) p.cv_url = null;
+  }
+  return application;
+};
 
 // Same dedupe/upsert rule as findOrCreateGuestForEmail in
 // recruiterViewMessages.controller.js — kept local so this file has no
@@ -69,6 +85,17 @@ export const requestHubCode = async (req, res) => {
     return res.status(400).json({ message: "A valid email is required." });
   }
 
+  // Stops one address being flooded with codes
+  const { count, error: countErr } = await supabase
+    .from("recruiter_hub_codes")
+    .select("id", { count: "exact", head: true })
+    .eq("email", email)
+    .gt("expires_at", new Date().toISOString());
+  if (countErr) return res.status(500).json({ message: countErr.message });
+  if (count >= MAX_ACTIVE_CODES) {
+    return res.status(429).json({ message: "Too many code requests. Please wait a few minutes and try again." });
+  }
+
   const code = String(randomInt(100000, 999999));
   const expiresAt = new Date(Date.now() + CODE_TTL_MINUTES * 60_000).toISOString();
 
@@ -76,7 +103,12 @@ export const requestHubCode = async (req, res) => {
   if (error) return res.status(500).json({ message: error.message });
 
   const { subject, html } = recruiterHubAccessCodeEmail({ code });
-  await sendEmail({ to: email, subject, html });
+  try {
+    await sendEmail({ to: email, subject, html });
+  } catch (mailErr) {
+    console.error("requestHubCode: email failed:", mailErr.message);
+    return res.status(502).json({ message: "We couldn't send the code. Please try again." });
+  }
 
   return res.json({ message: "Code sent." });
 };
@@ -145,7 +177,7 @@ export const listHubApplications = async (req, res) => {
     .eq("id", jobId)
     .maybeSingle();
   if (jobErr) return res.status(500).json({ message: jobErr.message });
-  if (!job || job.recruiter_email !== payload.email || job.apply_method !== "platform") {
+  if (!job || !sameEmail(job.recruiter_email, payload.email) || job.apply_method !== "platform") {
     return res.status(403).json({ message: "Not authorized for this job." });
   }
 
@@ -162,7 +194,7 @@ export const listHubApplications = async (req, res) => {
     .order("applied_at", { ascending: false });
   if (error) return res.status(500).json({ message: error.message });
 
-  return res.json({ data: applications });
+  return res.json({ data: applications.map(withSafeCv) });
 };
 
 // =============================
@@ -298,10 +330,24 @@ export const startHubConversation = async (req, res) => {
 
   if (jobId) {
     const { data: job } = await supabase.from("jobs").select("id, recruiter_email, apply_method").eq("id", jobId).maybeSingle();
-    if (!job || job.recruiter_email !== payload.email || job.apply_method !== "platform") {
+    if (!job || !sameEmail(job.recruiter_email, payload.email) || job.apply_method !== "platform") {
       return res.status(403).json({ message: "Not authorized for this job." });
     }
   }
+
+  // Only people who applied to one of this recruiter's one-click jobs can be messaged
+  const { data: applied, error: appliedErr } = await supabase
+    .from("applications")
+    .select("job_id, jobs ( recruiter_email, apply_method )")
+    .eq("applicant_id", candidateId);
+  if (appliedErr) return res.status(500).json({ message: appliedErr.message });
+  const allowed = (applied || []).some(
+    (a) =>
+      a.jobs?.apply_method === "platform" &&
+      sameEmail(a.jobs.recruiter_email, payload.email) &&
+      (!jobId || String(a.job_id) === String(jobId))
+  );
+  if (!allowed) return res.status(403).json({ message: "You can only message people who applied to your job." });
 
   let guest;
   try {
@@ -327,6 +373,7 @@ export const startHubConversation = async (req, res) => {
       `and(participant_one.eq.${recruiterUserId},participant_two.eq.${candidateId}),` +
         `and(participant_one.eq.${candidateId},participant_two.eq.${recruiterUserId})`
     )
+    .limit(1) // more than one match would otherwise be an error
     .maybeSingle();
   if (findErr) return res.status(500).json({ message: findErr.message });
 

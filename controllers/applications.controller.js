@@ -8,10 +8,40 @@ import {
   applicationConfirmationEmail,
 } from "../lib/emailTemplates.js";
 import * as notificationService from "../services/notificationService.js";
+import { getMissingForApplicant } from "../lib/applicantProfile.js";
 
 // in-app messaging (DB2) for informal-job applications
 import { findOrCreateConversation } from "../lib/conversations.js";
 import messagingAdminDB from "../lib/messagingAdminDB.js";
+
+// Stops the application if the profile isn't ready. Returns true when it has
+// already sent a response. 422 on purpose: the frontend treats 401 as sign-out.
+const rejectIfProfileIncomplete = async (res, applicantId, workType) => {
+  let missing;
+  try {
+    missing = await getMissingForApplicant(applicantId, workType);
+  } catch (e) {
+    console.error("Profile check failed:", e.message);
+    res.status(500).json({ message: "Couldn't check your profile. Please try again." });
+    return true;
+  }
+  if (!missing.length) return false;
+  res.status(422).json({
+    code: "PROFILE_INCOMPLETE",
+    message: `Finish your profile to apply: ${missing.join("; ")}`,
+    missing,
+  });
+  return true;
+};
+
+// How a job accepts applications. Keep in step with JobDetail.jsx.
+const getEffectiveMethod = (job) => {
+  if (job.work_type === "informal") return "platform";
+  if (["platform", "email", "link"].includes(job.apply_method)) return job.apply_method;
+  if (job.apply_email) return "email";
+  if (job.apply_link) return "link";
+  return "platform";
+};
 
 // =============================
 // POST /applications
@@ -46,15 +76,17 @@ export const createApplication = async (req, res) => {
 
   const { data: job } = await supabase
     .from("jobs")
-    .select("id, title, work_type, status, submitted_by_business_id")
+    .select("id, title, work_type, status, submitted_by_business_id, apply_method, apply_email, apply_link, expires_at, taken_down_at")
     .eq("id", job_id)
     .maybeSingle();
 
   if (!job) return res.status(404).json({ message: "Job not found" });
 
+  const applyMethod = getEffectiveMethod(job);
+
   // ─────────────── EXTERNAL WEBSITE (tracking only) ───────────────
   if (method === "external") {
-    if (job.work_type === "informal") {
+    if (applyMethod !== "link") {
       return res.status(400).json({ message: "External tracking is only for company-website jobs." });
     }
 
@@ -107,6 +139,16 @@ export const createApplication = async (req, res) => {
       .from("applications").select("*")
       .eq("job_id", job_id).eq("applicant_id", applicantId).maybeSingle();
     if (existing) return res.status(200).json({ data: existing });
+
+    // Applications stop when the business takes the job down or its time ends
+    if (job.taken_down_at) {
+      return res.status(410).json({ message: "The business has stopped taking applications for this job." });
+    }
+    if (job.expires_at && new Date(job.expires_at) <= new Date()) {
+      return res.status(410).json({ message: "This job is no longer open." });
+    }
+
+    if (await rejectIfProfileIncomplete(res, applicantId, "informal")) return;
 
     // ── Current location (captured in the Jobnix Direct popup) ──
     const locationLabel =
@@ -172,7 +214,25 @@ export const createApplication = async (req, res) => {
     return res.status(201).json({ data: row });
   }
 
-  // ─────────────── FORMAL JOBS: unchanged ───────────────
+  // ─────────────── FORMAL JOBS ───────────────
+  if (applyMethod !== "platform") {
+    return res.status(400).json({ message: "This job doesn't accept one-click applications." });
+  }
+  if (job.submitted_by_business_id === applicantId) {
+    return res.status(400).json({ message: "You can't apply to your own job." });
+  }
+
+  // Already applied? Return it as is (don't reset accepted/rejected).
+  // An unconfirmed external row isn't a real application, so it can be replaced.
+  const { data: previous, error: prevErr } = await supabase
+    .from("applications").select("*")
+    .eq("job_id", job_id).eq("applicant_id", applicantId).maybeSingle();
+  if (prevErr) return res.status(500).json({ message: prevErr.message });
+  if (previous && !(previous.method === "external" && previous.confirmed === false)) {
+    return res.status(200).json({ data: previous });
+  }
+
+  if (await rejectIfProfileIncomplete(res, applicantId, "formal")) return;
 
   const { data, error } = await supabase
     .from("applications")

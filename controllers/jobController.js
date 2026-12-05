@@ -1,4 +1,4 @@
-import { supabase } from "../config/supabase.js";
+ import { supabase } from "../config/supabase.js";
 import messagingAdminDB from "../lib/messagingAdminDB.js";
 import * as notificationService from "../services/notificationService.js";
 import * as jobsRepo from "../lib/jobsRepo.js"; 
@@ -6,6 +6,7 @@ import { PLANS } from "../config/plans.js";
 import { findOrCreateConversation } from "../lib/conversations.js";
 import { sendEmail } from "../lib/email.js";
 import { candidateApplicationEmail } from "../lib/emailTemplates.js";
+import { getMissingForApplicant } from "../lib/applicantProfile.js";
 
 // Informal job submit / edit / approve / reject / my-jobs live in their own
 // file (plans, workers, one-edit rule, review days given back, decline reasons).
@@ -573,6 +574,23 @@ export const applyToJob = async (req, res) => {
       .maybeSingle();
     if (already) return res.status(409).json({ success: false, message: "You've already applied to this job" });
 
+    if (job.submitted_by_business_id === req.userId) {
+      return res.status(400).json({ success: false, message: "You can't apply to your own job." });
+    }
+
+    // A database error here throws, so the application is not saved
+    const missing = await getMissingForApplicant(
+      req.userId, job.work_type === "informal" ? "informal" : "formal"
+    );
+    if (missing.length) {
+      return res.status(422).json({
+        success: false,
+        code: "PROFILE_INCOMPLETE",
+        message: `Finish your profile to apply: ${missing.join("; ")}`,
+        missing,
+      });
+    }
+
     const { data: application, error: appErr } = await supabase
       .from("applications")
       .insert({ job_id: jobId, applicant_id: req.userId, cover_note: coverNote })
@@ -727,8 +745,16 @@ export const applyByEmail = async (req, res) => {
       return res.status(400).json({ success: false, message: "You can't apply to your own job." });
     }
 
+    // cv_url can be written from the browser, and storage is read here with the
+    // service-role key, so only use a file in the applicant's own folder
+    const storedCv = profile?.cv_url;
+    const cvPath =
+      typeof storedCv === "string" && storedCv.startsWith(`${req.userId}/`) && !storedCv.includes("..")
+        ? storedCv
+        : null;
+
     // Need at least a CV or a public profile to send the employer
-    if (!profile?.cv_url && !profile?.username) {
+    if (!cvPath && !profile?.username) {
       return res.status(400).json({ success: false, code: "NO_CV", message: "Upload your CV to your profile first" });
     }
 
@@ -758,7 +784,7 @@ export const applyByEmail = async (req, res) => {
     const [withCompany] = await attachPosterInfo([job]);
     const applicantName = profile.full_name || "Applicant";
 
-    const attachment = profile.cv_url ? await fetchCvAttachment(profile.cv_url, applicantName) : null;
+    const attachment = cvPath ? await fetchCvAttachment(cvPath, applicantName) : null;
 
     let coverAttachment = null;
     if (coverPath) {
@@ -773,10 +799,10 @@ export const applyByEmail = async (req, res) => {
 
     // Signed link for the "View CV" fallback (valid 7 days)
     let cvLink = null;
-    if (profile.cv_url) {
+    if (cvPath) {
       const { data: signed } = await supabase.storage
         .from(CV_BUCKET)
-        .createSignedUrl(profile.cv_url, 60 * 60 * 24 * 7);
+        .createSignedUrl(cvPath, 60 * 60 * 24 * 7);
       cvLink = signed?.signedUrl || null;
     }
 
@@ -877,7 +903,7 @@ export const getJobApplicants = async (req, res) => {
       .from("applications")
       .select("*")
       .eq("job_id", id)
-      .order("created_at", { ascending: false });
+      .order("applied_at", { ascending: false });
     if (appsErr) throw appsErr;
 
     const applicantIds = applications.map((a) => a.applicant_id);

@@ -1,4 +1,4 @@
- // ═══════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
 // controllers/informalJobs.controller.js  (ONE file: posting + applying)
 //
 // Everything about informal jobs that changed: areas, informal pay, duration
@@ -19,6 +19,7 @@ import { supabase } from "../config/supabase.js";
 import * as notificationService from "../services/notificationService.js";
 import messagingAdminDB from "../lib/messagingAdminDB.js";
 import { findOrCreateConversation } from "../lib/conversations.js";
+import { getMissingForApplicant } from "../lib/applicantProfile.js";
 
 // Same slug generator as jobs.controller.js (kept here so this file doesn't
 // import from that one, which would be a circular import).
@@ -522,13 +523,18 @@ export const approveJob = async (req, res) => {
 
     const { data: job, error: fetchErr } = await supabase
       .from("jobs")
-      .select("title, payment_status, work_type, duration_days, expires_at, review_started_at, submitted_by_business_id")
+      .select("title, status, payment_status, work_type, duration_days, expires_at, review_started_at, submitted_by_business_id")
       .eq("id", id)
       .single();
     if (fetchErr) throw fetchErr;
 
     if (job.payment_status !== "paid") {
       return res.status(400).json({ success: false, message: "Cannot approve a job that hasn't been paid for" });
+    }
+
+    // Approving a live job again would restart its clock
+    if (job.status !== "pending") {
+      return res.status(400).json({ success: false, message: "Only jobs waiting for review can be approved" });
     }
 
     const now = new Date();
@@ -737,6 +743,31 @@ export const applyToInformalJob = async (req, res) => {
       Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
     if (!locationLabel && !hasCoords) {
       return res.status(400).json({ success: false, message: "Please tell us where you are right now to apply." });
+    }
+
+    // Can't apply to your own job. (An invalid id is left for the database function to report.)
+    const { data: target } = await supabase
+      .from("jobs").select("submitted_by_business_id").eq("id", jobId).maybeSingle();
+    if (target?.submitted_by_business_id === userId) {
+      return res.status(400).json({ success: false, message: "You can't apply to your own job." });
+    }
+
+    // The profile must be ready. A database error throws, so nothing is saved.
+    const missing = await getMissingForApplicant(userId, "informal");
+    if (missing.length) {
+      // Someone who already applied should hear that, not "finish your profile"
+      const { data: previous } = await supabase
+        .from("applications").select("id")
+        .eq("job_id", jobId).eq("applicant_id", userId).maybeSingle();
+      if (previous) {
+        return res.status(409).json({ success: false, message: KNOWN_ERRORS.ALREADY_APPLIED[1] });
+      }
+      return res.status(422).json({
+        success: false,
+        code: "PROFILE_INCOMPLETE",
+        message: `Finish your profile to apply: ${missing.join("; ")}`,
+        missing,
+      });
     }
 
     const { data, error } = await supabase.rpc("apply_to_informal_job", {
