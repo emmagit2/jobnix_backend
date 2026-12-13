@@ -23,6 +23,7 @@ import recruiterHubRoutes from "./route/recruiterHub.js"; // one dashboard — e
 import userMessagesRoutes from "./route/userMessages.js";
 import emailsRouter from "./route/emails.routes.js";
 import { supabase } from "./config/supabase.js";
+import externalJobsRoutes from "./route/externalJobs.routes.js";
 
 import whatsappRoutes from "./route/whatsapp.js";
 import paymentRoutes from "./route/paymentRoutes.js";
@@ -101,7 +102,7 @@ app.use("/api", profileViewRoutes);
 app.use(syncUserRoutes);
 app.use("/api", recruiterHubRoutes);
 app.use("/api", verifyRouter); // → POST /api/verify
-
+app.use("/api/external-jobs", externalJobsRoutes);
 // ── Misc / health ─────────────────────────────────────────────────────
 app.get("/", (req, res) => {
   res.json({ success: true, message: "Job API is running 🚀" });
