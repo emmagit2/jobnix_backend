@@ -1,18 +1,14 @@
-// services/notificationService.js
-import { supabase } from "../config/supabase.js";
+ import { supabase } from "../config/supabase.js";
 import webpush from "web-push";
+import { sendEmail } from "../lib/email.js";
+import { notificationEmail } from "../lib/notificationEmail.js";
 
-// Set these three env vars. Generate the key pair once with:
-//   npx web-push generate-vapid-keys
 webpush.setVapidDetails(
   process.env.VAPID_SUBJECT || "mailto:support@jobnix.ng",
   process.env.VAPID_PUBLIC_KEY,
   process.env.VAPID_PRIVATE_KEY
 );
 
-// Maps a notification "type" to the notification_preferences column that
-// gates it. weekly_summary intentionally has no gate check here — the cron
-// job already only queries phone_verified businesses for it.
 const PREFERENCE_COLUMN = {
   new_applicant: "new_applicant",
   application_status_change: "application_status_change",
@@ -22,130 +18,119 @@ const PREFERENCE_COLUMN = {
   message: "messages",
   weekly_summary: "weekly_summary",
 };
+const BUSINESS_EMAILS = ["new_applicant", "message", "job_expiring_soon"];
 
-async function isEnabled(businessId, type) {
-  const column = PREFERENCE_COLUMN[type];
-  if (!column) return true; // unknown type — don't silently block it
-
-  const { data, error } = await supabase
+async function getPrefs(businessId) {
+  const { data } = await supabase
     .from("notification_preferences")
-    .select(column)
+    .select("*")
     .eq("business_id", businessId)
-    .single();
-
-  // No preferences row yet, or a read error — default to sending rather
-  // than silently dropping a notification because of a missing row.
-  if (error || !data) return true;
-  return data[column] !== false;
+    .maybeSingle();
+  return data || {};
 }
 
-async function sendPush(businessId, { title, body, link }) {
+async function emailUser(userId, { title, body, link }) {
+  try {
+    const { data } = await supabase.from("profiles").select("email").eq("id", userId).maybeSingle();
+    if (!data?.email) return;
+    const url = `${process.env.PUBLIC_SITE_URL || "https://jobnix.ng"}${link || ""}`;
+    await sendEmail({ to: data.email, ...notificationEmail({ title, body, url }) });
+  } catch (err) {
+    console.error("notification email failed:", err.message);
+  }
+}
+
+async function sendPush(column, id, payload) {
   const { data: subs, error } = await supabase
     .from("push_subscriptions")
     .select("id, endpoint, p256dh, auth")
-    .eq("business_id", businessId);
+    .eq(column, id);
   if (error || !subs?.length) return;
-
-  const payload = JSON.stringify({ title, body, link });
 
   await Promise.all(
     subs.map(async (sub) => {
       try {
         await webpush.sendNotification(
           { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-          payload
+          JSON.stringify(payload)
         );
       } catch (err) {
-        // 410 Gone / 404 = the browser unsubscribed or the subscription
-        // expired — clean it up so we stop wasting sends on it.
         if (err.statusCode === 410 || err.statusCode === 404) {
           await supabase.from("push_subscriptions").delete().eq("id", sub.id);
         } else {
-          console.error("sendPush error for subscription", sub.id, err.message);
+          console.error("sendPush error:", sub.id, err.message);
         }
       }
     })
   );
 }
 
-// Core entry point. Writes the in-app feed row (respecting preferences)
-// and fires a push in parallel. Every specific notify* helper below
-// funnels through this.
-async function notify(businessId, type, { title, body, link, metadata } = {}) {
-  const enabled = await isEnabled(businessId, type);
-  if (!enabled) return;
+// "to" is a businessId, or { applicantId }
+async function notify(to, type, { title, body, link, email } = {}) {
+  try {
+    const isApplicant = Boolean(to?.applicantId);
+    const column = isApplicant ? "applicant_id" : "business_id";
+    const id = isApplicant ? to.applicantId : to;
+    if (!id) return;
 
-  const { error: insertErr } = await supabase.from("notifications").insert({
-    business_id: businessId,
-    type,
-    title,
-    body,
-    link: link || null,
-    metadata: metadata || null,
-  });
-  if (insertErr) console.error("notify() insert error:", insertErr.message);
+    const prefs = isApplicant ? {} : await getPrefs(id);
+    if (prefs[PREFERENCE_COLUMN[type]] === false) return;
 
-  await sendPush(businessId, { title, body, link });
+    const { error } = await supabase
+      .from("notifications")
+      .insert({ [column]: id, type, title, body, link: link || null });
+    if (error) console.error("notify insert error:", error.message);
+
+    const wantsEmail = isApplicant
+      ? email ?? type === "message"
+      : BUSINESS_EMAILS.includes(type) && prefs.email_notifications !== false;
+    if (wantsEmail) emailUser(id, { title, body, link }); // no await: keeps requests fast
+
+    await sendPush(column, id, { title, body, link });
+  } catch (err) {
+    console.error("notify error:", err.message);
+  }
 }
 
-// =============================
-// Specific notification helpers — call these from your controllers
-// =============================
+const money = (amount, currency) => `${currency} ${Number(amount).toLocaleString()}`;
 
-export async function notifyNewApplicant(businessId, jobTitle, applicantName) {
-  await notify(businessId, "new_applicant", {
-    title: "New applicant",
-    body: `${applicantName} applied for "${jobTitle}"`,
-    link: "/dashboard/applicants",
-  });
-}
+// ── Business ──
+export const notifyNewApplicant = (businessId, jobTitle, applicantName) =>
+  notify(businessId, "new_applicant", { title: "New applicant", body: `${applicantName} applied for "${jobTitle}"`, link: "/dashboard/applicants" });
 
-export async function notifyApplicationStatusChange(businessId, applicantName, jobTitle, status) {
-  await notify(businessId, "application_status_change", {
-    title: "Application updated",
-    body: `${applicantName}'s application for "${jobTitle}" is now ${status}`,
-    link: "/dashboard/applicants",
-  });
-}
+export const notifyApplicationStatusChange = (businessId, applicantName, jobTitle, status) =>
+  notify(businessId, "application_status_change", { title: "Application updated", body: `${applicantName}'s application for "${jobTitle}" is now ${status}`, link: "/dashboard/applicants" });
 
-// Kept as the same name/signature cronController.js already calls.
-export async function notifyJobExpiringSoon(businessId, jobTitle, deadline) {
-  await notify(businessId, "job_expiring_soon", {
-    title: "Job posting expiring soon",
-    body: `"${jobTitle}" closes on ${new Date(deadline).toLocaleDateString()}`,
-    link: "/dashboard/jobs",
-  });
-}
+export const notifyJobExpiringSoon = (businessId, jobTitle, deadline) =>
+  notify(businessId, "job_expiring_soon", { title: "Job posting expiring soon", body: `"${jobTitle}" closes on ${new Date(deadline).toLocaleDateString("en-NG")}`, link: "/dashboard/jobs" });
 
-export async function notifyPaymentSuccess(businessId, jobTitle, amount, currency = "NGN") {
-  await notify(businessId, "payment_success", {
-    title: "Payment successful",
-    body: `Payment of ${currency} ${Number(amount).toLocaleString()} for "${jobTitle}" was received`,
-    link: "/dashboard/jobs",
-  });
-}
+export const notifyPaymentSuccess = (businessId, jobTitle, amount, currency = "NGN") =>
+  notify(businessId, "payment_success", { title: "Payment successful", body: `Payment of ${money(amount, currency)} for "${jobTitle}" was received`, link: "/dashboard/jobs" });
 
-export async function notifyReferralCommissionEarned(businessId, referredBusinessName, amount, currency = "NGN") {
-  await notify(businessId, "referral_commission", {
-    title: "Referral commission earned",
-    body: `You earned ${currency} ${Number(amount).toLocaleString()} from ${referredBusinessName}'s job posting`,
-    link: "/dashboard/referrals",
-  });
-}
+export const notifyReferralCommissionEarned = (businessId, name, amount, currency = "NGN") =>
+  notify(businessId, "referral_commission", { title: "Referral commission earned", body: `You earned ${money(amount, currency)} from ${name}'s job posting`, link: "/dashboard/referrals" });
 
-export async function notifyNewMessage(businessId, senderName, preview) {
-  await notify(businessId, "message", {
-    title: `New message from ${senderName}`,
-    body: preview,
-    link: "/dashboard/messages",
-  });
-}
+export const notifyNewMessage = (businessId, senderName, preview) =>
+  notify(businessId, "message", { title: `New message from ${senderName}`, body: preview, link: "/dashboard/messages" });
 
-// Kept as the same name/signature cronController.js already calls.
-export async function notifyWeeklySummary(businessId, summaryText) {
-  await notify(businessId, "weekly_summary", {
-    title: "Your weekly summary",
-    body: summaryText,
-    link: "/dashboard",
+export const notifyWeeklySummary = (businessId, summaryText) =>
+  notify(businessId, "weekly_summary", { title: "Your weekly summary", body: summaryText, link: "/dashboard" });
+
+// ── Job seeker ──
+export const notifyApplicantMessage = (applicantId, senderName, preview) =>
+  notify({ applicantId }, "message", { title: `New message from ${senderName}`, body: preview, link: "/messages" });
+
+export const notifyApplicationReceived = (applicantId, jobTitle, { email = false } = {}) =>
+  notify({ applicantId }, "application_status_change", { title: "Application sent", body: `Your application for "${jobTitle}" was sent`, link: "/my-applications", email });
+
+export const notifyApplicantStatus = (applicantId, jobTitle, status) =>
+  notify({ applicantId }, "application_status_change", { title: "Application updated", body: `Your application for "${jobTitle}" is now ${status}`, link: "/my-applications", email: true });
+
+export const notifyJobAlert = (applicantId, matches, urgent) => {
+  const first = matches[0].job;
+  return notify({ applicantId }, "job_alert", {
+    title: urgent ? "Urgent job near you" : "New jobs for you",
+    body: matches.length === 1 ? first.title : `${first.title} and ${matches.length - 1} more`,
+    link: `/jobs/${first.slug}`,
   });
-}
+};

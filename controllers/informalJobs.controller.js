@@ -716,7 +716,7 @@ const KNOWN_ERRORS = {
 };
 
 // POST /jobs/informal/:id/apply   body: { message? }
-export const applyToInformalJob = async (req, res) => {
+ export const applyToInformalJob = async (req, res) => {
   try {
     const userId = currentUserId(req);
     if (!userId) {
@@ -731,8 +731,7 @@ export const applyToInformalJob = async (req, res) => {
         .json({ success: false, message: `Your message is too long (max ${MESSAGE_MAX} characters).` });
     }
 
-    // Where the applicant is right now (same "Where are you right now?" answer the
-    // business sees on the Applicants page and in Stats).
+    // Where the applicant is right now
     const locationLabel =
       typeof req.body?.applicant_location === "string" ? req.body.applicant_location.trim().slice(0, 200) : "";
     const lat = req.body?.applicant_lat;
@@ -745,17 +744,16 @@ export const applyToInformalJob = async (req, res) => {
       return res.status(400).json({ success: false, message: "Please tell us where you are right now to apply." });
     }
 
-    // Can't apply to your own job. (An invalid id is left for the database function to report.)
+    // Can't apply to your own job
     const { data: target } = await supabase
-      .from("jobs").select("submitted_by_business_id").eq("id", jobId).maybeSingle();
+      .from("jobs").select("title, submitted_by_business_id").eq("id", jobId).maybeSingle();
     if (target?.submitted_by_business_id === userId) {
       return res.status(400).json({ success: false, message: "You can't apply to your own job." });
     }
 
-    // The profile must be ready. A database error throws, so nothing is saved.
+    // The profile must be ready
     const missing = await getMissingForApplicant(userId, "informal");
     if (missing.length) {
-      // Someone who already applied should hear that, not "finish your profile"
       const { data: previous } = await supabase
         .from("applications").select("id")
         .eq("job_id", jobId).eq("applicant_id", userId).maybeSingle();
@@ -782,7 +780,6 @@ export const applyToInformalJob = async (req, res) => {
         const [status, text] = KNOWN_ERRORS[code];
         return res.status(status).json({ success: false, message: text });
       }
-      // 22P02 = the id in the URL isn't a valid uuid
       if (error.code === "22P02") {
         return res.status(404).json({ success: false, message: KNOWN_ERRORS.JOB_NOT_FOUND[1] });
       }
@@ -792,7 +789,7 @@ export const applyToInformalJob = async (req, res) => {
         .json({ success: false, message: "Couldn't send your application. Please try again." });
     }
 
-    // Save the location on the application row (non-fatal if it fails).
+    // Save the location (non-fatal if it fails)
     const { error: locErr } = await supabase
       .from("applications")
       .update({
@@ -804,20 +801,13 @@ export const applyToInformalJob = async (req, res) => {
       .eq("applicant_id", userId);
     if (locErr) console.error("[informalApplications] saving location failed (non-fatal):", locErr.message);
 
-    // Deliver the applicant's message to the business: it lands in their in-app
-    // Messages (same as formal one-click applications) and they get a notification.
-    // Non-fatal: the application is already saved, so a messaging problem must
-    // not make the applicant see an error.
+    // Tell the job seeker the application was sent
+await notificationService.notifyApplicationReceived(userId, target?.title || "this job", { email: true });
+    // Message and notify the business (non-fatal)
     try {
-      const { data: job } = await supabase
-        .from("jobs")
-        .select("title, submitted_by_business_id")
-        .eq("id", jobId)
-        .maybeSingle();
-
-      if (job?.submitted_by_business_id) {
+      if (target?.submitted_by_business_id) {
         const { conversationId, applicantName } = await findOrCreateConversation({
-          businessId: job.submitted_by_business_id,
+          businessId: target.submitted_by_business_id,
           applicantId: userId,
           jobId,
         });
@@ -826,15 +816,17 @@ export const applyToInformalJob = async (req, res) => {
           conversation_id: conversationId,
           sender_id: userId,
           content:
-            `${applicantName} applied for "${job.title}"` +
+            `${applicantName} applied for "${target.title}"` +
             (locationLabel ? ` \u2014 currently in ${locationLabel}.` : ".") +
             (message ? `\n\n${message}` : ""),
         });
-        if (msgErr) throw msgErr;
+        if (msgErr) console.error("[informalApplications] message failed:", msgErr.message);
 
-        if (typeof notificationService.notifyNewApplicant === "function") {
-          await notificationService.notifyNewApplicant(job.submitted_by_business_id, job.title, applicantName);
-        }
+        await notificationService.notifyNewApplicant(
+          target.submitted_by_business_id,
+          target.title,
+          applicantName
+        );
       }
     } catch (chatErr) {
       console.error("[informalApplications] message/notify failed (non-fatal):", chatErr.message);

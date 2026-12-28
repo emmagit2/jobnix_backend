@@ -154,7 +154,7 @@ const toGroups = (tags, legacy) =>
 // messaging. Informal jobs store their owner directly. Formal jobs belong to
 // whoever `recruiter_email` matches (a business account, or a guest recruiter
 // who has since signed up). ──────────────────────────────────────────────────
-const resolveBusinessIdForJob = async (job) => {
+ export const resolveBusinessIdForJob = async (job) => {
   if (job.submitted_by_business_id) return job.submitted_by_business_id;
 
   if (!job.recruiter_email) return null;
@@ -1115,7 +1115,7 @@ export const getMyInformalApplicants = async (req, res) => {
 // Same as before, plus: when you Accept or Reject someone, they get a message
 // in their in-app chat. Moving back to "pending" sends nothing. A failed
 // message never makes the accept/reject fail.
-export const updateApplicantStatus = async (req, res) => {
+ export const updateApplicantStatus = async (req, res) => {
   try {
     const { applicationId } = req.params;
     const dbStatus = { pending: "applied", accepted: "accepted", rejected: "rejected" }[req.body.status];
@@ -1137,11 +1137,18 @@ export const updateApplicantStatus = async (req, res) => {
 
     const changed = app.status !== dbStatus;
 
-    const { error: updErr } = await supabase.from("applications").update({ status: dbStatus }).eq("id", applicationId);
+    const { error: updErr } = await supabase
+      .from("applications")
+      .update({ status: dbStatus })
+      .eq("id", applicationId);
     if (updErr) throw updErr;
 
     // Tell the applicant (non-fatal)
     if (changed && (dbStatus === "accepted" || dbStatus === "rejected")) {
+      // In-app, push and email notification
+      await notificationService.notifyApplicantStatus(app.applicant_id, app.jobs.title, dbStatus);
+
+      // Chat message
       try {
         const { conversationId } = await findOrCreateConversation({
           businessId: req.businessId,

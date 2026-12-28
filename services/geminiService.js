@@ -1,21 +1,18 @@
-// services/geminiService.js
+ // services/geminiService.js
 //
 // JobNix WhatsApp business assistant (Gemini function calling).
 // Every number and name comes from your database via the tools below.
 //
-// Posting a job: Gemini only STARTS the flow with startJobPosting (the owner's original
-// message is passed along). Reading the details, price and payment link are handled by
-// services/postJobFlowService.js.
+// Posting a job: the bot NEVER assumes formal or informal. If the owner did not say,
+// it asks. Informal jobs are posted here in WhatsApp (services/postJobFlowService.js).
+// Formal jobs get the dashboard link.
 //
-// Built against your real schema:
 //   jobs.submitted_by_business_id  -> the owning business
 //   jobs.status                    -> draft | pending | approved | rejected
 //   jobs.deadline (formal)         -> expiry date for formal jobs
 //   jobs.expires_at (informal)     -> expiry time for informal jobs
-//   jobs.view_count / click_count / application_count
-//
-// STILL A GUESS: the applications table (not shared yet). See APPLICATIONS_TABLE.
-// If it fails, the bot falls back to the application_count stored on each job.
+//   applications.applied_at        -> when the person applied
+//   applications.applicant_id      -> user_profiles.id (for the name)
 import { GoogleGenAI } from "@google/genai";
 import { supabase } from "../config/supabase.js";
 import { startJobPosting } from "./postJobFlowService.js";
@@ -25,11 +22,7 @@ if (!apiKey) console.warn("[geminiService] GEMINI_API_KEY is not set in .env");
 const ai = new GoogleGenAI({ apiKey });
 const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 
-const APPLICATIONS_TABLE = "applications"; // expects: job_id, status, created_at, + a name column
-
 // Dashboard links the bot can send when WhatsApp can't do the task.
-// Defaults all open the business dashboard. If your dashboard opens a specific tab from
-// the URL, set these in .env (e.g. DASH_PATH_APPLICANTS=/business/dashboard?tab=applicants).
 const FRONTEND_URL = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
 const DASHBOARD_PATHS = {
   overview: process.env.DASH_PATH_OVERVIEW || "/business/dashboard",
@@ -60,6 +53,32 @@ const MAX_RETRIES = 2;
 const BASE_DELAY_MS = 1000;
 const MAX_TOOL_ROUNDS = 5;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ── Formal or informal ─────────────────────────────────────────────────────
+const WORK_TYPE_QUESTION =
+  "Sure, I can help you hire. Is this a formal or an informal job?\n\n" +
+  "• Formal: official company employment. Applicants apply with a CV or profile.\n" +
+  "• Informal: skilled or hands-on work for your business, paid daily, weekly, monthly or per job.\n\n" +
+  "Please reply FORMAL or INFORMAL.";
+
+// Returns "formal", "informal", or null if they didn't clearly say
+function readWorkType(text) {
+  const informal = /\binformal\b/i.test(text);
+  const formal = /\bformal\b/i.test(text);
+  if (informal === formal) return null; // neither, or both
+  return informal ? "informal" : "formal";
+}
+
+async function handlePosting(businessId, message, type = readWorkType(message)) {
+  if (!type) return { firstMessage: WORK_TYPE_QUESTION };
+
+  if (type === "formal") {
+    const { link } = getDashboardLink({ section: "post_job" });
+    return { firstMessage: `You can post your formal job on your dashboard:\n${link}` };
+  }
+
+  return startJobPosting(businessId, message); // informal
+}
 
 // ── Tool declarations ──────────────────────────────────────────────────────
 const tools = [
@@ -98,8 +117,7 @@ const tools = [
       },
       {
         name: "listApplicants",
-        description:
-          "List recent applicants. Pass jobTitle for one job, or omit it for all jobs.",
+        description: "List recent applicants. Pass jobTitle for one job, or omit it for all jobs.",
         parameters: {
           type: "object",
           properties: {
@@ -111,9 +129,9 @@ const tools = [
       {
         name: "startJobPosting",
         description:
-          "Start posting a new job here in WhatsApp. Use when the owner wants to post, create or " +
-          "advertise a job or hire someone. Takes no arguments. Do not ask them for details first: " +
-          "their message is read automatically and only missing details are asked after this.",
+          "Start posting a new job. Use when the owner wants to post, create or advertise a job " +
+          "or hire someone. Takes no arguments. Do not ask them anything first: their message is " +
+          "read automatically, including whether it is formal or informal.",
         parameters: { type: "object", properties: {} },
       },
       {
@@ -166,6 +184,7 @@ function jobState(job) {
 function summarizeJob(job) {
   const out = {
     title: job.title,
+    type: job.work_type,
     state: jobState(job),
     views: job.view_count,
     clicks: job.click_count,
@@ -191,8 +210,6 @@ function periodStart(period) {
   return new Date(now - (period === "week" ? 7 : 30) * 86400000);
 }
 
-const applicantName = (a) => a.applicant_name || a.full_name || a.name || "Applicant";
-
 async function fetchBusinessJobs(businessId) {
   const { data, error } = await supabase
     .from("jobs")
@@ -216,6 +233,17 @@ async function findJobsByTitle(businessId, title) {
     .limit(3);
   if (error) throw error;
   return data || [];
+}
+
+// { applicantId: fullName }
+async function fetchApplicantNames(ids) {
+  if (!ids.length) return {};
+  const { data, error } = await supabase.from("user_profiles").select("id, full_name").in("id", ids);
+  if (error) {
+    console.error("[geminiService] applicant names failed:", error.message);
+    return {};
+  }
+  return Object.fromEntries(data.map((p) => [p.id, p.full_name]));
 }
 
 // ── Tool implementations ───────────────────────────────────────────────────
@@ -288,14 +316,13 @@ async function listApplicants(businessId, { jobTitle, limit } = {}) {
 
   const take = Math.min(Math.max(Number(limit) || 5, 1), 10);
   const { data, error } = await supabase
-    .from(APPLICATIONS_TABLE)
-    .select("*")
+    .from("applications")
+    .select("job_id, applicant_id, status, applied_at")
     .in("job_id", scope.jobIds)
-    .order("created_at", { ascending: false })
+    .order("applied_at", { ascending: false })
     .limit(take);
 
   if (error) {
-    // Fallback: no applicant details, but counts per job still work.
     console.error("[geminiService] applications lookup failed:", error.message);
     return {
       detailsUnavailable: true,
@@ -303,14 +330,16 @@ async function listApplicants(businessId, { jobTitle, limit } = {}) {
     };
   }
 
+  const names = await fetchApplicantNames([...new Set(data.map((a) => a.applicant_id))]);
+
   return {
     hasPostedJobs: true,
     count: data.length,
     applicants: data.map((a) => ({
-      name: applicantName(a),
+      name: names[a.applicant_id] || "Applicant",
       job: scope.titleById[a.job_id] || "Unknown job",
       status: a.status || "new",
-      appliedAt: a.created_at,
+      appliedAt: a.applied_at,
     })),
   };
 }
@@ -321,12 +350,12 @@ async function getApplicationsSummary(businessId, { period } = {}) {
 
   const p = period || "week";
   let query = supabase
-    .from(APPLICATIONS_TABLE)
-    .select("job_id, created_at")
+    .from("applications")
+    .select("job_id, applied_at")
     .in("job_id", scope.jobIds)
     .limit(1000);
   const start = periodStart(p);
-  if (start) query = query.gte("created_at", start.toISOString());
+  if (start) query = query.gte("applied_at", start.toISOString());
 
   const { data, error } = await query;
   if (error) {
@@ -364,7 +393,7 @@ async function functionRouter(businessId, name, args, userMessage = "") {
     if (name === "getJobStats") return await getJobStats(businessId, args.jobTitle);
     if (name === "listApplicants") return await listApplicants(businessId, args);
     if (name === "getApplicationsSummary") return await getApplicationsSummary(businessId, args);
-    if (name === "startJobPosting") return await startJobPosting(businessId, userMessage);
+    if (name === "startJobPosting") return await handlePosting(businessId, userMessage);
     return { error: "unknown_function" };
   } catch (err) {
     console.error(`[geminiService] tool ${name} failed:`, err);
@@ -417,8 +446,8 @@ function buildSystemInstruction() {
     "6) If a job title isn't found, say so and offer to list their jobs. If several jobs match, list them and ask which one. " +
     "7) If a tool returns detailsUnavailable or periodUnavailable, give the counts you do have and say applicant names or dates aren't available right now. " +
     "8) If a tool returns an error, apologise briefly and ask them to try again. " +
-    "9) If they want to post a job, call startJobPosting and reply with its firstMessage exactly as given, word for word. " +
-    "The questions, price and payment link are handled automatically after that. Never quote a price yourself. " +
+    "9) If they want to post a job or hire someone, call startJobPosting straight away. " +
+    "Never decide yourself whether a job is formal or informal, and never quote a price. " +
     "If they say they want to post on the website or dashboard instead, call getDashboardLink with section post_job " +
     "and send the link on its own line. " +
     "10) You cannot edit or delete jobs, review or message applicants, change the business profile, or see payment history in WhatsApp. " +
@@ -441,6 +470,16 @@ export async function answerBusinessQuestion(businessId, userMessage, history = 
   const cleanHistory = [...history];
   while (cleanHistory.length && cleanHistory[0].role === "model") cleanHistory.shift();
 
+  // Are they answering "formal or informal?"
+  const reversed = [...cleanHistory].reverse();
+  const lastBot = reversed.find((h) => h.role === "model")?.parts?.[0]?.text || "";
+  const answer = readWorkType(userMessage);
+  if (answer && lastBot.includes("formal or an informal job")) {
+    const original = reversed.find((h) => h.role === "user")?.parts?.[0]?.text || "";
+    const result = await handlePosting(businessId, `${original}\n${userMessage}`, answer);
+    return result.firstMessage || "Sorry, I couldn't start your job post. Please try again.";
+  }
+
   const contents = [...cleanHistory, { role: "user", parts: [{ text: userMessage }] }];
   const config = { tools, systemInstruction: buildSystemInstruction() };
 
@@ -454,6 +493,8 @@ export async function answerBusinessQuestion(businessId, userMessage, history = 
     const responseParts = [];
     for (const call of response.functionCalls) {
       const output = await functionRouter(businessId, call.name, call.args || {}, userMessage);
+      // Send posting messages exactly as written, so Gemini can't reword them
+      if (call.name === "startJobPosting" && output?.firstMessage) return output.firstMessage;
       responseParts.push({ functionResponse: { name: call.name, response: { output }, id: call.id } });
     }
     contents.push({ role: "user", parts: responseParts });

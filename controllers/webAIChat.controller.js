@@ -774,6 +774,19 @@ const askGemini = async (system, contents, pinnedModel, forceTool) => {
 // GET /ai-chat/status
 // Tells the page whether to show the button, what to say first, and whether a
 // saved job is waiting to be resumed (after verification, or an unpaid draft).
+
+// Checks Paystack for one saved draft, newest reference first
+ // Checks Paystack for one saved draft, newest reference first
+const checkDraftPayments = async (draft, businessId) => {
+  let waiting = false;
+  for (const ref of [...(draft.payment_references || [])].reverse()) {
+    const { status } = await finalizeAiDraftPayment(ref, businessId);
+    if (status === "success" || status === "review") return status;
+    if (status === "pending") waiting = true;
+  }
+  return waiting ? "pending" : "unpaid";
+};
+
 export const getChatStatus = async (req, res) => {
   try {
     const businessId = currentUserId(req);
@@ -783,6 +796,21 @@ export const getChatStatus = async (req, res) => {
     const access = await getAssistantAccess(businessId);
     if (!access.allowed) {
       return res.json({ success: true, data: { show_assistant: false } });
+    }
+
+    // NEW: check whether a saved job has already been paid for
+    try {
+      const { data: unpaid, error: unpaidErr } = await supabase
+        .from("ai_job_drafts")
+        .select("*")
+        .eq("business_id", String(businessId))
+        .eq("status", "awaiting_payment")
+        .order("created_at", { ascending: false })
+        .limit(3);
+      if (unpaidErr) throw unpaidErr;
+      for (const d of unpaid) await checkDraftPayments(d, businessId);
+    } catch (e) {
+      console.error("[webAIChat] payment re-check failed:", e.message);
     }
 
     const next = await getNextJob(businessId);
@@ -833,6 +861,8 @@ export const getChatStatus = async (req, res) => {
     return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
 };
+
+ 
 
 // POST /ai-chat   body: { messages: [{ role, content }], location?: { lat, lng } }
 // Returns { success, data: { reply, place?, draft?, candidates?, message_draft? } }
@@ -943,7 +973,7 @@ export const sendAgentMessage = async (req, res) => {
 //   - must verify first  -> draft kept, code VERIFY_REQUIRED (page goes to Business Profile)
 //   - free job           -> the job is created and approved-ready right away
 //   - paid job           -> a Paystack payment is started. NO job is stored yet.
-const confirmJob = async (req, res) => {
+ const confirmJob = async (req, res) => {
   try {
     const businessId = currentUserId(req);
     if (!businessId) {
@@ -969,6 +999,25 @@ const confirmJob = async (req, res) => {
     if (!["ready", "awaiting_verification", "awaiting_payment"].includes(draft.status)) {
       return res.status(409).json({ success: false, message: "This job can't be confirmed. Tell me the job again." });
     }
+
+    // NEW: never start a second payment before checking the first one
+    if (draft.status === "awaiting_payment") {
+      const result = await checkDraftPayments(draft, businessId);
+      if (result === "success") {
+        return res.status(201).json({
+          success: true,
+          payment_required: false,
+          message: "We found your payment. Your job is submitted for approval.",
+        });
+      }
+      if (result !== "unpaid") {
+        return res.status(409).json({
+          success: false,
+          message: "Your payment is still being checked. Please don't pay again. Try later or contact support.",
+        });
+      }
+    }
+
     if (new Date(draft.expires_at) < new Date()) {
       return res.status(410).json({ success: false, message: "This job expired. Tell me the job again and I'll set it up." });
     }
@@ -1013,14 +1062,15 @@ const confirmJob = async (req, res) => {
 
       const { data: freed, error: freeErr } = await markJobPaid(job.id, 0, FREE_JOB_REFERENCE);
       if (freeErr) {
-        // Undo the job, otherwise the business would be asked to pay for their free job.
         console.error("[webAIChat] marking free job failed, removing it:", freeErr.message);
         await supabase.from("jobs").delete().eq("id", job.id);
         await patchDraft(draft.id, { status: "ready" });
         const used = freeErr.code === "23505"; // the database's one-free-job rule
         return res.status(used ? 409 : 500).json({
           success: false,
-          message: used ? "You've already used your free job. Tell me the job again and I'll set it up as a paid job." : "Couldn't post your free job. Please try again.",
+          message: used
+            ? "You've already used your free job. Tell me the job again and I'll set it up as a paid job."
+            : "Couldn't post your free job. Please try again.",
         });
       }
       await patchDraft(draft.id, { status: "completed", job_id: String(job.id) });

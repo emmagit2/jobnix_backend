@@ -2,6 +2,7 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken"; // npm install jsonwebtoken
 import { sendEmail } from "../lib/email.js";
+import { resolveBusinessIdForJob } from "./jobController.js";
 import {
   recruiterLinkEmail,
   recruiterAccessCodeEmail,
@@ -56,7 +57,7 @@ const getEffectiveMethod = (job) => {
 // (<tracking_code>@track.jobnix.com). Nothing is sent to the employer.
 // Email applications go through the apply-by-email route, not this one.
 // =============================
-export const createApplication = async (req, res) => {
+ export const createApplication = async (req, res) => {
   const applicantId = req.user.id;
   const {
     job_id, method, email_sent_to, email_body,
@@ -66,7 +67,6 @@ export const createApplication = async (req, res) => {
   if (!job_id || !method) {
     return res.status(400).json({ message: "job_id and method are required" });
   }
-
   if (method === "email") {
     return res.status(400).json({ message: "Email applications must be sent through the apply-by-email route." });
   }
@@ -76,7 +76,7 @@ export const createApplication = async (req, res) => {
 
   const { data: job } = await supabase
     .from("jobs")
-    .select("id, title, work_type, status, submitted_by_business_id, apply_method, apply_email, apply_link, expires_at, taken_down_at")
+    .select("id, title, work_type, status, submitted_by_business_id, recruiter_email, apply_method, apply_email, apply_link, expires_at, taken_down_at")
     .eq("id", job_id)
     .maybeSingle();
 
@@ -95,8 +95,6 @@ export const createApplication = async (req, res) => {
       .eq("job_id", job_id).eq("applicant_id", applicantId).maybeSingle();
 
     if (existing) {
-      // Only re-arm an unanswered external row. Never touch platform/email
-      // applications or ones the user already confirmed.
       if (existing.method === "external" && existing.confirmed === false) {
         const { data: refreshed, error: refErr } = await supabase
           .from("applications")
@@ -116,7 +114,7 @@ export const createApplication = async (req, res) => {
         applicant_id: applicantId,
         method: "external",
         status: "applied",
-        confirmed: false, // set by the server, never trusted from the client
+        confirmed: false,
         applied_at: new Date().toISOString(),
       })
       .select().single();
@@ -125,7 +123,7 @@ export const createApplication = async (req, res) => {
     return res.status(201).json({ data: row });
   }
 
-  // ─────────────── INFORMAL JOBS (always one-click) ───────────────
+  // ─────────────── INFORMAL JOBS ───────────────
   if (job.work_type === "informal") {
     if (job.status !== "approved") {
       return res.status(400).json({ message: "This job isn't open for applications." });
@@ -134,13 +132,11 @@ export const createApplication = async (req, res) => {
       return res.status(400).json({ message: "You can't apply to your own job." });
     }
 
-    // Already applied? Return it as is (don't reset accepted/rejected)
     const { data: existing } = await supabase
       .from("applications").select("*")
       .eq("job_id", job_id).eq("applicant_id", applicantId).maybeSingle();
     if (existing) return res.status(200).json({ data: existing });
 
-    // Applications stop when the business takes the job down or its time ends
     if (job.taken_down_at) {
       return res.status(410).json({ message: "The business has stopped taking applications for this job." });
     }
@@ -150,11 +146,8 @@ export const createApplication = async (req, res) => {
 
     if (await rejectIfProfileIncomplete(res, applicantId, "informal")) return;
 
-    // ── Current location (captured in the Jobnix Direct popup) ──
     const locationLabel =
       typeof applicant_location === "string" ? applicant_location.trim().slice(0, 200) : "";
-
-    // typeof check on purpose: Number(null) === 0 would save a fake location
     const hasCoords =
       typeof applicant_lat === "number" && typeof applicant_lng === "number" &&
       Number.isFinite(applicant_lat) && Number.isFinite(applicant_lng) &&
@@ -178,9 +171,8 @@ export const createApplication = async (req, res) => {
       .select().single();
     if (insErr) return res.status(500).json({ message: insErr.message });
 
-    // Non-fatal: the application is already saved above, so a failure here
-    // must not turn a successful apply into an error for the applicant.
-    // counter + conversation + first message + notify the poster
+    // Tell the job seeker
+await notificationService.notifyApplicationReceived(applicantId, job.title, { email: true });
     try {
       await supabase.rpc("increment_job_application", { p_job_id: job.id });
 
@@ -197,11 +189,9 @@ export const createApplication = async (req, res) => {
           `${applicantName} applied for "${job.title}"` +
           (locationLabel ? ` — currently in ${locationLabel}.` : "."),
       });
-      if (msgErr) throw msgErr;
-      // last_message_at is bumped by the trg_bump_conversation_last_message
-      // trigger in DB2 — make sure that trigger exists, otherwise update
-      // conversations.last_message_at here yourself.
+      if (msgErr) console.error("Post-apply message failed:", msgErr.message);
 
+      // Tell the employer
       await notificationService.notifyNewApplicant(
         job.submitted_by_business_id,
         job.title,
@@ -222,8 +212,6 @@ export const createApplication = async (req, res) => {
     return res.status(400).json({ message: "You can't apply to your own job." });
   }
 
-  // Already applied? Return it as is (don't reset accepted/rejected).
-  // An unconfirmed external row isn't a real application, so it can be replaced.
   const { data: previous, error: prevErr } = await supabase
     .from("applications").select("*")
     .eq("job_id", job_id).eq("applicant_id", applicantId).maybeSingle();
@@ -253,19 +241,32 @@ export const createApplication = async (req, res) => {
 
   if (error) return res.status(500).json({ message: error.message });
 
+  // Notify the job seeker and the employer
+  try {
+    await notificationService.notifyApplicationReceived(applicantId, job.title);
+
+    const businessId = await resolveBusinessIdForJob(job);
+    if (businessId) {
+      const name = req.user.user_metadata?.full_name || "A job seeker";
+      await notificationService.notifyNewApplicant(businessId, job.title, name);
+    }
+  } catch (e) {
+    console.error("Formal apply notify failed:", e.message);
+  }
+
   (async () => {
     try {
-      const { data: job } = await supabase
+      const { data: info } = await supabase
         .from("jobs")
         .select("title, slug, companies(name)")
         .eq("id", job_id)
         .single();
 
       const { subject, html } = applicationConfirmationEmail({
-        jobTitle: job?.title || "the job",
-        companyName: job?.companies?.name || "",
+        jobTitle: info?.title || "the job",
+        companyName: info?.companies?.name || "",
         applicantName: req.user.user_metadata?.full_name || req.user.email?.split("@")[0],
-        jobUrl: job?.slug ? `${process.env.PUBLIC_SITE_URL || "https://jobnix.ng"}/jobs/${job.slug}` : null,
+        jobUrl: info?.slug ? `${process.env.PUBLIC_SITE_URL || "https://jobnix.ng"}/jobs/${info.slug}` : null,
       });
 
       await sendEmail({ to: req.user.email, subject, html });
@@ -276,7 +277,6 @@ export const createApplication = async (req, res) => {
 
   return res.status(201).json({ data });
 };
-
 // =============================
 // PATCH /applications/:id/confirm
 // The user says "Yes, I applied" for an external application.
