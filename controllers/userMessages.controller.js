@@ -1,28 +1,19 @@
  // controllers/userMessages.controller.js
 //
-// Messaging for ANY logged-in user (jobseeker, business, corporate) —
-// the "log in and see your inbox" path. This is intentionally separate
-// from recruiterViewMessages.controller.js (the LINK + CODE, no-login
-// guest flow) because identity works differently here:
+// Messaging for ANY logged-in user (jobseeker, business, corporate): the
+// "log in and see your inbox" path. This is separate from
+// recruiterViewMessages.controller.js (the LINK + CODE guest flow):
 //
 //   recruiterViewMessages.controller.js -> recruiter_guests row, keyed by
 //                                           verified email (no account)
-//   userMessages.controller.js          -> req.userId, straight from
-//                                           requireAuth (real Supabase
-//                                           session, Database 1)
+//   userMessages.controller.js          -> req.userId, from requireAuth
+//                                           (Supabase session, Database 1)
 //
-// No guest lookup, no recruiter_guests, no merged_user_id logic needed
-// here — a logged-in user's id IS their permanent Database 2 identity.
-// It gets there via syncUserToMessagingDB (called on every login, see
-// hooks/useAuth.jsx + routes/syncUser.js), and any OLDER guest-authored
-// conversations under a matching email get re-pointed onto this same id
-// by claimGuestHistory (routes/syncUser.js) the first time that user logs
-// in with a recruiter role. By the time a request hits this file, that
-// re-pointing has already happened — this file just reads/writes using
-// req.userId as-is.
+// A logged-in user's id IS their permanent Database 2 identity. It gets
+// there via syncUserToMessagingDB, and older guest conversations are
+// re-pointed onto it by claimGuestHistory (routes/syncUser.js).
 //
-// Auth: every route using this controller must run requireAuth first,
-// so req.userId is always set.
+// Auth: every route using this controller must run requireAuth first.
 
 import messagingAdminDB from "../lib/messagingAdminDB.js";
 import { notifyMessageRecipient } from "../lib/notifyMessage.js";
@@ -44,20 +35,20 @@ export const listConversations = async (req, res) => {
         participant_one,
         participant_two,
         p1:users!conversations_participant_one_fkey(id, display_name, avatar_url, role, org_name),
-        p2:users!conversations_participant_two_fkey(id, display_name, avatar_url, role, org_name)
+        p2:users!conversations_participant_two_fkey(id, display_name, avatar_url, role, org_name),
+        messages(content, created_at)
       `)
       .or(`participant_one.eq.${userId},participant_two.eq.${userId}`)
-      .order("last_message_at", { ascending: false });
+      .order("last_message_at", { ascending: false })
+      // Only the newest message of each conversation, for the preview
+      .order("created_at", { referencedTable: "messages", ascending: false })
+      .limit(1, { referencedTable: "messages" });
 
     if (error) {
       console.error("CHATS ERROR:", error);
       return res.status(500).json({ message: error.message });
     }
 
-    // ✅ Sent as "other_user" (snake_case) — this is the exact key
-    // Messages.jsx's normalizeConversation looks for. It was previously sent
-    // as "otherUser" (camelCase), which normalizeConversation never matched,
-    // so every conversation fell through to its "Applicant" fallback name.
     await fillMissingNames(data.map((c) => (c.participant_one === userId ? c.p2 : c.p1)));
 
     // Count messages from the other person that haven't been read yet
@@ -74,6 +65,7 @@ export const listConversations = async (req, res) => {
       return {
         id: c.id,
         last_message_at: c.last_message_at,
+        last_message: c.messages?.[0]?.content || "",
         other_user: other,
         unread_count: unreadRows?.filter((m) => m.conversation_id === c.id).length || 0,
         // also included flat, in case anything else reads these directly
@@ -165,20 +157,16 @@ export const reply = async (req, res) => {
     console.error("[reply] failed to bump last_message_at for", conversationId, touchErr);
   }
 
-  // ✅ Respond to the browser now — the message is saved, that's the part
-  // the "send" spinner is waiting on. Everything below (WhatsApp
-  // notification) is best-effort and must not hold the response open.
+  // Respond first: the message is saved. Notifications are best-effort.
   res.json({ ok: true, data: inserted });
 
-  // Email and push to the other person, after the response has been sent
   const recipientId = convo.participant_one === userId ? convo.participant_two : convo.participant_one;
   notifyMessageRecipient({ recipientId, senderId: userId, content: content.trim(), jobId: convo.job_id });
 };
 
 // =============================
 // POST /messages/start
-// Start a NEW conversation with another user (e.g. a business messaging a
-// candidate directly from a logged-in dashboard, not the guest flow).
+// Start a NEW conversation with another user.
 // body: { otherUserId, content }
 // =============================
 export const startConversation = async (req, res) => {
@@ -222,7 +210,7 @@ export const startConversation = async (req, res) => {
     console.error("[startConversation] failed to bump last_message_at for", conversationId, touchErr);
   }
 
-  // ✅ Same fix as reply(): respond first, notify after.
+  // Respond first, notify after.
   res.json({ ok: true, conversationId });
 
   notifyMessageRecipient({ recipientId: otherUserId, senderId: userId, content: content.trim() });
