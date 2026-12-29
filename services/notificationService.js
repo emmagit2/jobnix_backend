@@ -26,12 +26,12 @@ async function getPrefs(businessId) {
   return data || {};
 }
 
-async function emailUser(userId, { title, body, link }) {
+async function emailUser(userId, { title, body, link, isMessage }) {
   try {
     const { data } = await supabase.from("profiles").select("email").eq("id", userId).maybeSingle();
     if (!data?.email) return;
     const url = `${process.env.PUBLIC_SITE_URL || "https://jobnix.ng"}${link || ""}`;
-    await sendEmail({ to: data.email, ...notificationEmail({ title, body, url }) });
+    await sendEmail({ to: data.email, ...notificationEmail({ title, body, url, isMessage }) });
   } catch (err) {
     console.error("notification email failed:", err.message);
   }
@@ -72,17 +72,23 @@ async function notify(to, type, { title, body, link, email } = {}) {
     const prefs = isApplicant ? {} : await getPrefs(id);
     if (prefs[PREFERENCE_COLUMN[type]] === false) return;
 
+    // The in-app notification keeps the preview: the user is signed in to see it
     const { error } = await supabase
       .from("notifications")
       .insert({ [column]: id, type, title, body, link: link || null });
     if (error) console.error("notify insert error:", error.message);
 
+    const isMessage = type === "message";
     const wantsEmail = isApplicant
-      ? email ?? type === "message"
+      ? email ?? isMessage
       : BUSINESS_EMAILS.includes(type) && prefs.email_notifications !== false;
-    if (wantsEmail) emailUser(id, { title, body, link }); // no await: keeps requests fast
+    if (wantsEmail) emailUser(id, { title, body, link, isMessage }); // no await: keeps requests fast
 
-    await sendPush(id, { title, body, link });
+    // Message pushes show no sender or preview, so nothing private appears on a lock screen
+    const push = isMessage
+      ? { title: "New message", body: "Open Jobnix to read it.", link }
+      : { title, body, link };
+    await sendPush(id, push);
   } catch (err) {
     console.error("notify error:", err.message);
   }
