@@ -33,52 +33,60 @@ import { fillMissingNames } from "../lib/fillMissingNames.js";
 // List every conversation the logged-in user is part of.
 // =============================
 export const listConversations = async (req, res) => {
-  const userId = req.userId;
+  try {
+    const userId = req.userId;
 
-  const { data, error } = await messagingAdminDB
-    .from("conversations")
-    .select(`
-      id,
-      last_message_at,
-      participant_one,
-      participant_two,
-      p1:users!conversations_participant_one_fkey(id, display_name, avatar_url, role, org_name),
-      p2:users!conversations_participant_two_fkey(id, display_name, avatar_url, role, org_name)
-    `)
-    .or(`participant_one.eq.${userId},participant_two.eq.${userId}`)
-    .order("last_message_at", { ascending: false });
+    const { data, error } = await messagingAdminDB
+      .from("conversations")
+      .select(`
+        id,
+        last_message_at,
+        participant_one,
+        participant_two,
+        p1:users!conversations_participant_one_fkey(id, display_name, avatar_url, role, org_name),
+        p2:users!conversations_participant_two_fkey(id, display_name, avatar_url, role, org_name)
+      `)
+      .or(`participant_one.eq.${userId},participant_two.eq.${userId}`)
+      .order("last_message_at", { ascending: false });
 
-  if (error) return res.status(500).json({ message: error.message });
+    if (error) {
+      console.error("CHATS ERROR:", error);
+      return res.status(500).json({ message: error.message });
+    }
 
-  // ✅ Sent as "other_user" (snake_case) — this is the exact key
-  // Messages.jsx's normalizeConversation looks for. It was previously sent
-  // as "otherUser" (camelCase), which normalizeConversation never matched,
-  // so every conversation fell through to its "Applicant" fallback name.
-  await fillMissingNames(data.map((c) => (c.participant_one === userId ? c.p2 : c.p1)));
+    // ✅ Sent as "other_user" (snake_case) — this is the exact key
+    // Messages.jsx's normalizeConversation looks for. It was previously sent
+    // as "otherUser" (camelCase), which normalizeConversation never matched,
+    // so every conversation fell through to its "Applicant" fallback name.
+    await fillMissingNames(data.map((c) => (c.participant_one === userId ? c.p2 : c.p1)));
 
-  // Count messages from the other person that haven't been read yet
-  const { data: unreadRows, error: unreadErr } = await messagingAdminDB
-    .from("messages")
-    .select("conversation_id")
-    .in("conversation_id", data.map((c) => c.id))
-    .neq("sender_id", userId)
-    .is("read_at", null);
-  if (unreadErr) console.error("[listConversations] unread count failed:", unreadErr.message);
+    // Count messages from the other person that haven't been read yet
+    const { data: unreadRows, error: unreadErr } = await messagingAdminDB
+      .from("messages")
+      .select("conversation_id")
+      .in("conversation_id", data.map((c) => c.id))
+      .neq("sender_id", userId)
+      .is("read_at", null);
+    if (unreadErr) console.error("[listConversations] unread count failed:", unreadErr.message);
 
-  const conversations = data.map((c) => {
-    const other = c.participant_one === userId ? c.p2 : c.p1;
-    return {
-      id: c.id,
-      last_message_at: c.last_message_at,
-      other_user: other,
-      unread_count: unreadRows?.filter((m) => m.conversation_id === c.id).length || 0,
-      // also included flat, in case anything else reads these directly
-      other_name: other?.display_name || null,
-      other_avatar: other?.avatar_url || null,
-    };
-  });
+    const conversations = data.map((c) => {
+      const other = c.participant_one === userId ? c.p2 : c.p1;
+      return {
+        id: c.id,
+        last_message_at: c.last_message_at,
+        other_user: other,
+        unread_count: unreadRows?.filter((m) => m.conversation_id === c.id).length || 0,
+        // also included flat, in case anything else reads these directly
+        other_name: other?.display_name || null,
+        other_avatar: other?.avatar_url || null,
+      };
+    });
 
-  return res.json({ data: conversations });
+    return res.json({ data: conversations });
+  } catch (err) {
+    console.error("CHATS CRASH:", err);
+    return res.status(500).json({ message: err.message });
+  }
 };
 
 // =============================
