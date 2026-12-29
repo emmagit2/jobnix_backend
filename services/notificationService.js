@@ -1,13 +1,6 @@
  import { supabase } from "../config/supabase.js";
-import webpush from "web-push";
 import { sendEmail } from "../lib/email.js";
 import { notificationEmail } from "../lib/notificationEmail.js";
-
-webpush.setVapidDetails(
-  process.env.VAPID_SUBJECT || "mailto:support@jobnix.ng",
-  process.env.VAPID_PUBLIC_KEY,
-  process.env.VAPID_PRIVATE_KEY
-);
 
 const PREFERENCE_COLUMN = {
   new_applicant: "new_applicant",
@@ -44,32 +37,28 @@ async function emailUser(userId, { title, body, link }) {
   }
 }
 
-// All of this user's devices, whether registered as business or applicant
- async function sendPush(id, payload) {
-  const { data: subs, error } = await supabase
-    .from("push_subscriptions")
-    .select("id, endpoint, p256dh, auth")
-    .or(`business_id.eq.${id},applicant_id.eq.${id}`);
-  if (error) console.error("sendPush lookup error:", error.message);
-  console.log("[push] user:", id, "devices:", subs?.length || 0);
-  if (!subs?.length) return;
-
-  await Promise.all(
-    subs.map(async (sub) => {
-      try {
-        const res = await webpush.sendNotification(
-          { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-          JSON.stringify(payload)
-        );
-        console.log("[push] sent:", sub.id, res.statusCode);
-      } catch (err) {
-        console.error("[push] failed:", sub.id, err.statusCode, err.body || err.message);
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await supabase.from("push_subscriptions").delete().eq("id", sub.id);
-        }
-      }
-    })
-  );
+// OneSignal finds all of the user's devices by their user id (external_id)
+async function sendPush(id, { title, body, link }) {
+  const site = process.env.PUBLIC_SITE_URL || "https://jobnix.ng";
+  const res = await fetch("https://api.onesignal.com/notifications?c=push", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Key ${process.env.ONESIGNAL_API_KEY}`,
+    },
+    body: JSON.stringify({
+      app_id: process.env.ONESIGNAL_APP_ID,
+      target_channel: "push",
+      include_aliases: { external_id: [String(id)] },
+      headings: { en: title },
+      contents: { en: body },
+      url: `${site}${link || ""}`,
+    }),
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok || !result.id) {
+    console.error("sendPush error:", res.status, JSON.stringify(result.errors || result));
+  }
 }
 
 // "to" is a businessId, or { applicantId }
