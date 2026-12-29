@@ -57,7 +57,7 @@ const getEffectiveMethod = (job) => {
 // (<tracking_code>@track.jobnix.com). Nothing is sent to the employer.
 // Email applications go through the apply-by-email route, not this one.
 // =============================
- export const createApplication = async (req, res) => {
+  export const createApplication = async (req, res) => {
   const applicantId = req.user.id;
   const {
     job_id, method, email_sent_to, email_body,
@@ -189,7 +189,14 @@ await notificationService.notifyApplicationReceived(applicantId, job.title, { em
           `${applicantName} applied for "${job.title}"` +
           (locationLabel ? ` — currently in ${locationLabel}.` : "."),
       });
-      if (msgErr) console.error("Post-apply message failed:", msgErr.message);
+      if (msgErr) {
+        console.error("Post-apply message failed:", msgErr.message);
+      } else {
+        await messagingAdminDB
+          .from("conversations")
+          .update({ last_message_at: new Date().toISOString() })
+          .eq("id", conversationId);
+      }
 
       // Tell the employer
       await notificationService.notifyNewApplicant(
@@ -277,7 +284,7 @@ await notificationService.notifyApplicationReceived(applicantId, job.title, { em
 
   return res.status(201).json({ data });
 };
-// =============================
+  // =============================
 // PATCH /applications/:id/confirm
 // The user says "Yes, I applied" for an external application.
 // Scoped to the signed-in user's own external applications only, and it

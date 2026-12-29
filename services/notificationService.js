@@ -44,12 +44,14 @@ async function emailUser(userId, { title, body, link }) {
   }
 }
 
-async function sendPush(column, id, payload) {
+// All of this user's devices, whether registered as business or applicant
+async function sendPush(id, payload) {
   const { data: subs, error } = await supabase
     .from("push_subscriptions")
     .select("id, endpoint, p256dh, auth")
-    .eq(column, id);
-  if (error || !subs?.length) return;
+    .or(`business_id.eq.${id},applicant_id.eq.${id}`);
+  if (error) console.error("sendPush lookup error:", error.message);
+  if (!subs?.length) return;
 
   await Promise.all(
     subs.map(async (sub) => {
@@ -90,7 +92,7 @@ async function notify(to, type, { title, body, link, email } = {}) {
       : BUSINESS_EMAILS.includes(type) && prefs.email_notifications !== false;
     if (wantsEmail) emailUser(id, { title, body, link }); // no await: keeps requests fast
 
-    await sendPush(column, id, { title, body, link });
+    await sendPush(id, { title, body, link });
   } catch (err) {
     console.error("notify error:", err.message);
   }
