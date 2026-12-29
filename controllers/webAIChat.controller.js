@@ -62,7 +62,7 @@ const FREE_JOB_REFERENCE = "FREE-FIRST-JOB"; // also used by the unique index in
 
 // Prices (NGN). Keep in step with INFORMAL_PLANS / WORKER_EXTRA_FEE / MAX_WORKERS
 // in informalJobs.controller.js.
-const PLAN_FEES = { "3w": 1500, "1m": 2500, "2m": 3500 };
+const PLAN_FEES = { "3w": 2000, "1m": 3500, "2m": 4000 };
 const WORKER_EXTRA_FEE = 500;
 const MAX_WORKERS = 10;
 
@@ -187,7 +187,7 @@ const validateDraft = (raw, isFree) => {
   }
 
   d.plan = isFree ? FREE_PLAN_ID : cleanText(raw?.plan, 4);
-  if (!Object.hasOwn(PLAN_FEES, d.plan)) return { error: "which plan you want (3 weeks, 1 month or 2 months)" };
+  if (!Object.hasOwn(PLAN_FEES, d.plan)) return { error: "which plan you want (3 weeks, 1 month 2 weeks or 2 months)" };
 
   const payType = cleanText(raw?.pay_type, 10);
   d.pay_type = ["Daily", "Weekly", "Monthly", "Per job"].includes(payType) ? payType : "";
@@ -236,7 +236,11 @@ const getNextJob = async (businessId) => {
     .eq("payment_status", "paid")
     .neq("status", "draft");
   if (error) throw error;
-  const jobsPosted = count || 0;
+  // Remembered even if the job is later deleted (see free-job-tracking.sql)
+  const { data: used, error: usedErr } = await supabase
+    .from("free_job_claims").select("business_id").eq("business_id", String(businessId)).maybeSingle();
+  if (usedErr) throw usedErr;
+  const jobsPosted = used ? Math.max(count || 0, FREE_JOBS) : count || 0;
 
   if (jobsPosted < FREE_JOBS) return { kind: "free", jobsPosted };
 
@@ -286,7 +290,7 @@ const patchDraft = async (id, patch, onlyIfStatus) => {
 const publicDraft = (row) => ({
   draft_id: row.id,
   ...row.payload,
-  amount: row.amount,
+  amount: row.is_free ? 0 : priceFor(row.payload),
   is_free: row.is_free,
   status: row.status,
 });
@@ -373,9 +377,13 @@ const payerEmail = async (req) => {
   }
 };
 
-const callbackUrl = () =>
-  `${process.env.AI_PAY_CALLBACK_URL || `${process.env.FRONTEND_URL}/business/dashboard`}?tab=jobs&ai_pay=1`;
-
+const callbackUrl = () => {
+  const site = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
+  const url = new URL(process.env.AI_PAY_CALLBACK_URL || `${site}/business/dashboard`);
+  url.searchParams.set("tab", "jobs");
+  url.searchParams.set("ai_pay", "1");
+  return url.toString();
+};
 // ───────────────────────────────────────────────────────────────────────────
 // SECTION 4 — what the AI is told, and the tools it may use
 // ───────────────────────────────────────────────────────────────────────────
@@ -394,7 +402,7 @@ const SYSTEM_PROMPT = `You are the JobNix assistant, inside the JobNix app in Ni
 Use short, simple, friendly English. Use Naira (₦). Ask for only 1 or 2 missing things at a time.
 
 Informal job facts:
-- Plans: 3 weeks = ₦1,500, 1 month = ₦2,500, 2 months = ₦3,500. Each extra worker beyond the first adds ₦500 (max 10 workers).
+- Plans: 3 weeks = ₦2,000, 1 month 2 weeks (plan 1m) = ₦3,500, 2 months (plan 2m) = ₦4,000. Each extra worker beyond the first adds ₦500 (max 10 workers).
 - A job goes live after payment and approval by JobNix.
 - A live job gets ONE edit, only in the first 3 days.
 

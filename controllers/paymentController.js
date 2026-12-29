@@ -6,7 +6,7 @@ import * as businessProfilesRepo from "../lib/businessProfilesRepo.js";
 import * as paystackService from "../services/paystackService.js";
 import { sendText } from "../services/whatsappService.js";
 import { PLANS, PREMIUM_SUBSCRIPTION_FEE_KOBO } from "../config/plans.js";
- 
+ import { finalizeAiDraftPayment } from "./webAIChat.controller.js";
 const getBusinessEmail = async (businessId) => {
   const { data, error } = await supabase.from("profiles").select("email").eq("id", businessId).single();
   if (error) throw error;
@@ -238,7 +238,7 @@ export async function getPaymentStatus(req, res) {
 // localhost this simply won't be reached (Paystack can't call your
 // machine), and that's fine: handleCallback above covers local dev via the
 // same shared finalizePaymentIfSuccessful function.
-export async function handleWebhook(req, res) {
+ export async function handleWebhook(req, res) {
   const signature = req.headers["x-paystack-signature"];
   const valid = paystackService.verifyWebhookSignature(req.rawBody, signature);
   if (!valid) return res.sendStatus(401);
@@ -248,7 +248,14 @@ export async function handleWebhook(req, res) {
   const event = req.body;
   if (event.event !== "charge.success") return;
 
-  await finalizePaymentIfSuccessful(event.data.reference).catch((err) => {
-    console.error("finalizePaymentIfSuccessful (from webhook) failed:", err);
-  });
+  const reference = String(event.data?.reference || "");
+  try {
+    if (reference.startsWith("AIJ-")) {
+      await finalizeAiDraftPayment(reference); // payment started in the chat
+    } else {
+      await finalizePaymentIfSuccessful(reference); // all other payments
+    }
+  } catch (err) {
+    console.error("Webhook payment processing failed:", reference, err);
+  }
 }

@@ -20,6 +20,10 @@ const PREFERENCE_COLUMN = {
 };
 const BUSINESS_EMAILS = ["new_applicant", "message", "job_expiring_soon"];
 
+// Where business notifications open. The tab names match the business dashboard.
+const DASHBOARD = "/business/dashboard";
+const tabLink = (tab) => `${DASHBOARD}?tab=${tab}`;
+
 async function getPrefs(businessId) {
   const { data } = await supabase
     .from("notification_preferences")
@@ -96,25 +100,25 @@ const money = (amount, currency) => `${currency} ${Number(amount).toLocaleString
 
 // ── Business ──
 export const notifyNewApplicant = (businessId, jobTitle, applicantName) =>
-  notify(businessId, "new_applicant", { title: "New applicant", body: `${applicantName} applied for "${jobTitle}"`, link: "/dashboard/applicants" });
+  notify(businessId, "new_applicant", { title: "New applicant", body: `${applicantName} applied for "${jobTitle}"`, link: tabLink("applicants") });
 
 export const notifyApplicationStatusChange = (businessId, applicantName, jobTitle, status) =>
-  notify(businessId, "application_status_change", { title: "Application updated", body: `${applicantName}'s application for "${jobTitle}" is now ${status}`, link: "/dashboard/applicants" });
+  notify(businessId, "application_status_change", { title: "Application updated", body: `${applicantName}'s application for "${jobTitle}" is now ${status}`, link: tabLink("applicants") });
 
 export const notifyJobExpiringSoon = (businessId, jobTitle, deadline) =>
-  notify(businessId, "job_expiring_soon", { title: "Job posting expiring soon", body: `"${jobTitle}" closes on ${new Date(deadline).toLocaleDateString("en-NG")}`, link: "/dashboard/jobs" });
+  notify(businessId, "job_expiring_soon", { title: "Job posting expiring soon", body: `"${jobTitle}" closes on ${new Date(deadline).toLocaleDateString("en-NG")}`, link: tabLink("jobs") });
 
 export const notifyPaymentSuccess = (businessId, jobTitle, amount, currency = "NGN") =>
-  notify(businessId, "payment_success", { title: "Payment successful", body: `Payment of ${money(amount, currency)} for "${jobTitle}" was received`, link: "/dashboard/jobs" });
+  notify(businessId, "payment_success", { title: "Payment successful", body: `Payment of ${money(amount, currency)} for "${jobTitle}" was received`, link: tabLink("jobs") });
 
 export const notifyReferralCommissionEarned = (businessId, name, amount, currency = "NGN") =>
-  notify(businessId, "referral_commission", { title: "Referral commission earned", body: `You earned ${money(amount, currency)} from ${name}'s job posting`, link: "/dashboard/referrals" });
+  notify(businessId, "referral_commission", { title: "Referral commission earned", body: `You earned ${money(amount, currency)} from ${name}'s job posting`, link: tabLink("referral") });
 
 export const notifyNewMessage = (businessId, senderName, preview) =>
-  notify(businessId, "message", { title: `New message from ${senderName}`, body: preview, link: "/dashboard/messages" });
+  notify(businessId, "message", { title: `New message from ${senderName}`, body: preview, link: tabLink("messages") });
 
 export const notifyWeeklySummary = (businessId, summaryText) =>
-  notify(businessId, "weekly_summary", { title: "Your weekly summary", body: summaryText, link: "/dashboard" });
+  notify(businessId, "weekly_summary", { title: "Your weekly summary", body: summaryText, link: DASHBOARD });
 
 // ── Job seeker ──
 export const notifyApplicantMessage = (applicantId, senderName, preview) =>

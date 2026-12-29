@@ -60,7 +60,7 @@ Only when you have the job title and the job description, call draft_support_mes
 
 JobNix facts. If something is not here, say you don't know and suggest JobNix support.
 - Informal: first job is free (1 worker, 3 weeks).
-- Informal paid plans: 3 weeks ₦1,500, 1 month ₦2,500, 2 months ₦3,500. Each extra worker adds ₦500, up to 10.
+- Informal paid plans: 3 weeks ₦2,000, 1 month 2 weeks ₦3,500, 2 months ₦4,000. Each extra worker adds ₦500, up to 10.
 - From the 3rd informal job, the business verifies once by WhatsApp, phone code or NIN, then pays.
 - Formal jobs are posted by the JobNix team after the company emails support from its company email, with the job title and job description.
 - JobNix approves every job before it goes live.

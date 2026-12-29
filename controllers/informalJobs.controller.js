@@ -1,4 +1,4 @@
-// ═══════════════════════════════════════════════════════════════════════════
+ // ═══════════════════════════════════════════════════════════════════════════
 // controllers/informalJobs.controller.js  (ONE file: posting + applying)
 //
 // Everything about informal jobs that changed: areas, informal pay, duration
@@ -46,9 +46,32 @@ function generateSlug(title, company, location, shortId) {
 // How long a job runs and what it costs (NGN). The server decides the price,
 // the form only sends the plan id.
 const INFORMAL_PLANS = {
-  "3w": { days: 21, fee: 1500 },
-  "1m": { days: 30, fee: 2500 },
-  "2m": { days: 60, fee: 3500 },
+  "3w": { days: 21, fee: 2000 }, // Short hire
+  "1m": { days: 42, fee: 3500 }, // Standard: 1 month 2 weeks
+  "2m": { days: 60, fee: 4000 }, // Extended
+};
+
+// Each business gets its first informal job free: 3 weeks, 1 worker.
+// Keep these the same as in webAIChat.controller.js.
+const FREE_PLAN_ID = "3w";
+const FREE_JOB_REFERENCE = "FREE-FIRST-JOB";
+
+const isFirstJob = async (businessId) => {
+  // Remembered even if the job is later deleted (see free-job-tracking.sql)
+  const { data: used, error: usedErr } = await supabase
+    .from("free_job_claims").select("business_id").eq("business_id", String(businessId)).maybeSingle();
+  if (usedErr) throw usedErr;
+  if (used) return false;
+
+  const { count, error } = await supabase
+    .from("jobs")
+    .select("id", { count: "exact", head: true })
+    .eq("submitted_by_business_id", businessId)
+    .eq("work_type", "informal")
+    .eq("payment_status", "paid")
+    .neq("status", "draft");
+  if (error) throw error;
+  return !count;
 };
 
 // Extra charge by number of workers needed. 1 worker = no extra.
@@ -277,11 +300,12 @@ export const submitInformalJob = async (req, res) => {
     if (extras.error) return res.status(400).json({ success: false, message: extras.error });
 
     // How long the job runs, and how many workers are needed
-    const planId = req.body.plan;
+    const isFree = await isFirstJob(req.businessId);
+    const planId = isFree ? FREE_PLAN_ID : req.body.plan;
     const plan = INFORMAL_PLANS[planId];
     if (!plan) return res.status(400).json({ success: false, message: "Choose how long your job should run." });
 
-    const w = readWorkers(req.body.workers_needed);
+    const w = readWorkers(isFree ? 1 : req.body.workers_needed);
     if (w.error) return res.status(400).json({ success: false, message: w.error });
 
     // Who the employer wants to hire: male, female or both (and how many of each)
@@ -349,15 +373,25 @@ export const submitInformalJob = async (req, res) => {
         agent_liability_accepted_at: isAgent ? new Date().toISOString() : null,
 
         // Payment — required before the job can go live. Plan price + worker top-up.
-        payment_status: "pending",
-        payment_amount: priceFor(planId, w.workers),
+        // The first job is free, so it is saved as already paid at 0.
+        payment_status: isFree ? "paid" : "pending",
+        payment_amount: isFree ? 0 : priceFor(planId, w.workers),
         payment_currency: "NGN",
+        ...(isFree ? { payment_reference: FREE_JOB_REFERENCE, paid_at: new Date().toISOString() } : {}),
       }])
       .select()
       .single();
 
+    // The database allows only one free job per business (stops two requests at once)
+    if (error?.code === "23505" && isFree) {
+      return res.status(409).json({ success: false, message: "You've already used your free job. Please try again." });
+    }
     if (error) throw error;
-    res.status(201).json({ success: true, data, message: "Job submitted — pending approval and payment." });
+    res.status(201).json({
+      success: true,
+      data,
+      message: isFree ? "Your free job is submitted for approval." : "Job submitted — pending approval and payment.",
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

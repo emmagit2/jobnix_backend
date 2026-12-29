@@ -1,4 +1,4 @@
-// controllers/userMessages.controller.js
+ // controllers/userMessages.controller.js
 //
 // Messaging for ANY logged-in user (jobseeker, business, corporate) —
 // the "log in and see your inbox" path. This is intentionally separate
@@ -25,21 +25,8 @@
 // so req.userId is always set.
 
 import messagingAdminDB from "../lib/messagingAdminDB.js";
-import { supabase } from "../config/supabase.js";
-import * as notificationService from "../services/notificationService.js";
-
-// Fire-and-forget wrapper for the WhatsApp notification. This must NEVER be
-// awaited before res.json() — if the underlying WhatsApp/API call hangs or
-// is slow, awaiting it here would hang the whole HTTP response, which is
-// exactly what was making the frontend's "send" spinner spin forever even
-// though the message had already saved successfully.
-function notifyNewMessageInBackground(recipientId, senderName, jobTitle) {
-  notificationService
-    .notifyNewMessage(recipientId, senderName, jobTitle)
-    .catch((err) => {
-      console.error("[notifyNewMessage] failed (non-fatal):", err?.message || err);
-    });
-}
+import { notifyMessageRecipient } from "../lib/notifyMessage.js";
+import { fillMissingNames } from "../lib/fillMissingNames.js";
 
 // =============================
 // GET /messages/conversations
@@ -67,12 +54,24 @@ export const listConversations = async (req, res) => {
   // Messages.jsx's normalizeConversation looks for. It was previously sent
   // as "otherUser" (camelCase), which normalizeConversation never matched,
   // so every conversation fell through to its "Applicant" fallback name.
+  await fillMissingNames(data.map((c) => (c.participant_one === userId ? c.p2 : c.p1)));
+
+  // Count messages from the other person that haven't been read yet
+  const { data: unreadRows, error: unreadErr } = await messagingAdminDB
+    .from("messages")
+    .select("conversation_id")
+    .in("conversation_id", data.map((c) => c.id))
+    .neq("sender_id", userId)
+    .is("read_at", null);
+  if (unreadErr) console.error("[listConversations] unread count failed:", unreadErr.message);
+
   const conversations = data.map((c) => {
     const other = c.participant_one === userId ? c.p2 : c.p1;
     return {
       id: c.id,
       last_message_at: c.last_message_at,
       other_user: other,
+      unread_count: unreadRows?.filter((m) => m.conversation_id === c.id).length || 0,
       // also included flat, in case anything else reads these directly
       other_name: other?.display_name || null,
       other_avatar: other?.avatar_url || null,
@@ -163,26 +162,9 @@ export const reply = async (req, res) => {
   // notification) is best-effort and must not hold the response open.
   res.json({ ok: true, data: inserted });
 
-  // ── Fire-and-forget notification, AFTER the response has been sent ──
+  // Email and push to the other person, after the response has been sent
   const recipientId = convo.participant_one === userId ? convo.participant_two : convo.participant_one;
-
-  (async () => {
-    let jobTitle = "your job posting";
-    if (convo.job_id) {
-      const { data: job } = await supabase.from("jobs").select("title").eq("id", convo.job_id).maybeSingle();
-      if (job?.title) jobTitle = job.title;
-    }
-
-    const { data: senderUser } = await messagingAdminDB
-      .from("users")
-      .select("display_name")
-      .eq("id", userId)
-      .maybeSingle();
-
-    notifyNewMessageInBackground(recipientId, senderUser?.display_name || "Someone", jobTitle);
-  })().catch((err) => {
-    console.error("[reply] background notification setup failed:", err?.message || err);
-  });
+  notifyMessageRecipient({ recipientId, senderId: userId, content: content.trim(), jobId: convo.job_id });
 };
 
 // =============================
@@ -235,15 +217,5 @@ export const startConversation = async (req, res) => {
   // ✅ Same fix as reply(): respond first, notify after.
   res.json({ ok: true, conversationId });
 
-  (async () => {
-    const { data: senderUser } = await messagingAdminDB
-      .from("users")
-      .select("display_name")
-      .eq("id", userId)
-      .maybeSingle();
-
-    notifyNewMessageInBackground(otherUserId, senderUser?.display_name || "Someone", "your job posting");
-  })().catch((err) => {
-    console.error("[startConversation] background notification setup failed:", err?.message || err);
-  });
+  notifyMessageRecipient({ recipientId: otherUserId, senderId: userId, content: content.trim() });
 };
