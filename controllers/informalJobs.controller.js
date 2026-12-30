@@ -20,7 +20,7 @@ import * as notificationService from "../services/notificationService.js";
 import messagingAdminDB from "../lib/messagingAdminDB.js";
 import { findOrCreateConversation } from "../lib/conversations.js";
 import { getMissingForApplicant } from "../lib/applicantProfile.js";
-
+import { sendApplicationEmails } from "../lib/applicationEmails.js";
 // Same slug generator as jobs.controller.js (kept here so this file doesn't
 // import from that one, which would be a circular import).
 function generateSlug(title, company, location, shortId) {
@@ -749,7 +749,6 @@ const KNOWN_ERRORS = {
   ALREADY_APPLIED: [409, "You've already applied for this job."],
 };
 
-// POST /jobs/informal/:id/apply   body: { message? }
  export const applyToInformalJob = async (req, res) => {
   try {
     const userId = currentUserId(req);
@@ -835,8 +834,21 @@ const KNOWN_ERRORS = {
       .eq("applicant_id", userId);
     if (locErr) console.error("[informalApplications] saving location failed (non-fatal):", locErr.message);
 
-    // Tell the job seeker the application was sent
-await notificationService.notifyApplicationReceived(userId, target?.title || "this job", { email: true });
+    // In-app notice to the job seeker (non-fatal)
+    try {
+      await notificationService.notifyApplicationReceived(userId, target?.title || "this job");
+    } catch (e) {
+      console.error("[informalApplications] applicant notify failed:", e.message);
+    }
+
+    // Emails to the candidate AND the business that posted the job
+    await sendApplicationEmails({
+      jobId,
+      applicantId: userId,
+      businessId: target?.submitted_by_business_id,
+      coverLetterText: message,
+    });
+
     // Message and notify the business (non-fatal)
     try {
       if (target?.submitted_by_business_id) {
@@ -875,6 +887,7 @@ await notificationService.notifyApplicationReceived(userId, target?.title || "th
   }
 };
 
+ 
 // GET /jobs/my-informal-applications
 // Returns { id, job_id, status, applied_at, message, job: {...} } rows,
 // the shape MyCvPage.jsx expects.

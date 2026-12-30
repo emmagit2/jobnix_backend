@@ -2,12 +2,9 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken"; // npm install jsonwebtoken
 import { sendEmail } from "../lib/email.js";
+import { sendApplicationEmails } from "../lib/applicationEmails.js";
 import { resolveBusinessIdForJob } from "./jobController.js";
-import {
-  recruiterLinkEmail,
-  recruiterAccessCodeEmail,
-  applicationConfirmationEmail,
-} from "../lib/emailTemplates.js";
+import { recruiterLinkEmail, recruiterAccessCodeEmail } from "../lib/emailTemplates.js";
 import * as notificationService from "../services/notificationService.js";
 import { getMissingForApplicant } from "../lib/applicantProfile.js";
 
@@ -50,17 +47,19 @@ const getEffectiveMethod = (job) => {
 //
 // "platform" — informal jobs: requires the applicant's current location, saves
 // it, opens an in-app conversation with the poster and drops an "applied"
-// message into it. Formal jobs: unchanged.
+// message into it.
 //
 // "external" — the user clicked through to the employer's own website.
 // We save a row with confirmed = false so they get a tracking email
 // (<tracking_code>@track.jobnix.com). Nothing is sent to the employer.
 // Email applications go through the apply-by-email route, not this one.
+//
+// Every new "platform" application emails BOTH the candidate and the recruiter.
 // =============================
-  export const createApplication = async (req, res) => {
+export const createApplication = async (req, res) => {
   const applicantId = req.user.id;
   const {
-    job_id, method, email_sent_to, email_body,
+    job_id, method,
     applicant_location, applicant_lat, applicant_lng,
   } = req.body;
 
@@ -171,8 +170,18 @@ const getEffectiveMethod = (job) => {
       .select().single();
     if (insErr) return res.status(500).json({ message: insErr.message });
 
-    // Tell the job seeker
-await notificationService.notifyApplicationReceived(applicantId, job.title, { email: true });
+    // In-app notice to the job seeker, then emails to candidate and business
+    try {
+      await notificationService.notifyApplicationReceived(applicantId, job.title);
+    } catch (e) {
+      console.error("Applicant notify failed:", e.message);
+    }
+    await sendApplicationEmails({
+      jobId: job.id,
+      applicantId,
+      businessId: job.submitted_by_business_id,
+    });
+
     try {
       await supabase.rpc("increment_job_application", { p_job_id: job.id });
 
@@ -237,8 +246,8 @@ await notificationService.notifyApplicationReceived(applicantId, job.title, { em
         applicant_id: applicantId,
         method,
         status: "applied",
-        email_sent_to: method === "email" ? email_sent_to : null,
-        email_body: method === "email" ? email_body : null,
+        email_sent_to: null,
+        email_body: null,
         applied_at: new Date().toISOString(),
       },
       { onConflict: "job_id,applicant_id" }
@@ -248,11 +257,11 @@ await notificationService.notifyApplicationReceived(applicantId, job.title, { em
 
   if (error) return res.status(500).json({ message: error.message });
 
-  // Notify the job seeker and the employer
+  // In-app notices to the job seeker and the employer
+  let businessId = null;
   try {
+    businessId = await resolveBusinessIdForJob(job);
     await notificationService.notifyApplicationReceived(applicantId, job.title);
-
-    const businessId = await resolveBusinessIdForJob(job);
     if (businessId) {
       const name = req.user.user_metadata?.full_name || "A job seeker";
       await notificationService.notifyNewApplicant(businessId, job.title, name);
@@ -261,30 +270,13 @@ await notificationService.notifyApplicationReceived(applicantId, job.title, { em
     console.error("Formal apply notify failed:", e.message);
   }
 
-  (async () => {
-    try {
-      const { data: info } = await supabase
-        .from("jobs")
-        .select("title, slug, companies(name)")
-        .eq("id", job_id)
-        .single();
-
-      const { subject, html } = applicationConfirmationEmail({
-        jobTitle: info?.title || "the job",
-        companyName: info?.companies?.name || "",
-        applicantName: req.user.user_metadata?.full_name || req.user.email?.split("@")[0],
-        jobUrl: info?.slug ? `${process.env.PUBLIC_SITE_URL || "https://jobnix.ng"}/jobs/${info.slug}` : null,
-      });
-
-      await sendEmail({ to: req.user.email, subject, html });
-    } catch (emailErr) {
-      console.error("Application confirmation email failed:", emailErr.message);
-    }
-  })();
+  // Emails to candidate and recruiter
+  await sendApplicationEmails({ jobId: job_id, applicantId, businessId });
 
   return res.status(201).json({ data });
 };
-  // =============================
+
+// =============================
 // PATCH /applications/:id/confirm
 // The user says "Yes, I applied" for an external application.
 // Scoped to the signed-in user's own external applications only, and it
@@ -315,9 +307,7 @@ export const confirmApplication = async (req, res) => {
 
 // =============================
 // GET /applications/job/:jobId
-// The signed-in user's own application for one job — powers the
-// "Applied" vs "Apply Now" state, and the tracking card.
-// select("*") already includes tracking_code and confirmed.
+// The signed-in user's own application for one job.
 // =============================
 export const getApplicationForJob = async (req, res) => {
   const applicantId = req.user.id;
@@ -337,11 +327,7 @@ export const getApplicationForJob = async (req, res) => {
 
 // =============================
 // GET /applications/me
-// All of the signed-in user's applications, with job details joined in —
-// powers the "My Applications" page.
-// Also pulls work_type (for the Corporate/Informal split), the job's company
-// name + logo_url, and tracking_code, confirmed, the job's apply_link,
-// and the employer emails detected on each application.
+// All of the signed-in user's applications, with job details joined in.
 // =============================
 export const getMyApplications = async (req, res) => {
   const applicantId = req.user.id;
@@ -353,8 +339,7 @@ export const getMyApplications = async (req, res) => {
   const BASE = `id, method, status, applied_at, tracking_code, confirmed, ${JOB}`;
 
   // First try with the detected employer emails. If that relationship isn't
-  // available yet (schema cache not reloaded, table missing...), fall back to
-  // the plain list so the user's applications ALWAYS show up.
+  // available, fall back to the plain list so applications ALWAYS show up.
   let { data, error } = await supabase
     .from("applications")
     .select(`${BASE}, application_emails ( type, received_at )`)
@@ -376,8 +361,6 @@ export const getMyApplications = async (req, res) => {
 
 // =============================
 // ADMIN — GET /admin/applications
-// Every application across every job. This is the dashboard list.
-// Protected by adminCheck — no role check needed here.
 // =============================
 export const getAllApplicationsAdmin = async (req, res) => {
   const { data, error } = await supabase
@@ -398,9 +381,6 @@ export const getAllApplicationsAdmin = async (req, res) => {
 
 // =============================
 // ADMIN — GET /admin/jobs/:jobId/applications
-// Just the applicants for one job — same data the recruiter link shows,
-// but from the admin's authenticated dashboard instead of a public token.
-// Protected by adminCheck — no role check needed here.
 // =============================
 export const getApplicationsForJobAdmin = async (req, res) => {
   const { jobId } = req.params;
@@ -423,16 +403,9 @@ export const getApplicationsForJobAdmin = async (req, res) => {
 
 // =============================
 // ADMIN — POST /admin/jobs/:jobId/recruiter-link
-// Generates (or returns the existing) shareable token for a job, and hands
-// back the full URL to copy/send to the employer.
-// Protected by adminCheck — no role check needed here.
+// Only known origins are allowed, so recruiters can't be pointed at an
+// attacker-controlled domain.
 // =============================
-// The admin dashboard can be hit from localhost during development or
-// from the real jobnix.ng domain in production — the recruiter link should
-// match whichever one the admin is actually using, not always the same
-// hardcoded env var. Only known origins are allowed here (not just anything
-// sent in the Origin header) so this can't be abused to point recruiters at
-// an attacker-controlled domain.
 const ALLOWED_LINK_ORIGINS = [
   "http://localhost:5173",
   "https://jobnix.ng",
@@ -461,10 +434,6 @@ export const getOrCreateRecruiterLink = async (req, res) => {
 
   if (fetchErr) return res.status(404).json({ message: "Job not found" });
 
-  // A recruiter link only makes sense for one-click jobs — that's the only
-  // apply_method where applications live in our system for a recruiter to
-  // view. Check apply_method explicitly rather than relying on recruiter_email
-  // happening to be blank for other methods.
   if (job.apply_method !== "platform") {
     return res.status(400).json({ message: "Recruiter links are only available for one-click apply jobs." });
   }
@@ -484,15 +453,11 @@ export const getOrCreateRecruiterLink = async (req, res) => {
 
   const url = `${linkOrigin}/recruiter-view/${token}`;
 
-  // Auto-email the link to the recruiter every time the admin clicks
-  // "Get recruiter link" — whether it's brand new or already existed, this
-  // doubles as a "resend" so the admin doesn't have to copy/paste manually.
+  // Email the link to the recruiter every time (doubles as "resend")
   try {
     const { subject, html } = recruiterLinkEmail({ jobTitle: job.title, url });
     await sendEmail({ to: job.recruiter_email, subject, html });
   } catch (emailErr) {
-    // Token is already saved at this point — don't lose that — but tell the
-    // admin the email itself failed so they can send the link manually.
     return res.status(502).json({
       message: `Link created, but the email to the recruiter failed to send: ${emailErr.message}`,
       data: { token, url },
@@ -504,8 +469,7 @@ export const getOrCreateRecruiterLink = async (req, res) => {
 
 // =============================
 // PUBLIC — GET /recruiter-view/:token
-// No auth, but only returns enough to confirm the link is valid — NOT the
-// applicant list. That's unlocked separately via request-code/verify-code.
+// Confirms the link is valid. NOT the applicant list.
 // =============================
 export const getRecruiterView = async (req, res) => {
   const { token } = req.params;
@@ -522,8 +486,6 @@ export const getRecruiterView = async (req, res) => {
     return res.status(400).json({ message: "This link is no longer valid for this job." });
   }
 
-  // Mask the email so the page can say "code sent to j***@company.com"
-  // without fully exposing the address to anyone who just has the link.
   const masked = job.recruiter_email
     ? job.recruiter_email.replace(/^(.).*(@.*)$/, (_, first, domain) => `${first}***${domain}`)
     : null;
@@ -533,8 +495,7 @@ export const getRecruiterView = async (req, res) => {
 
 // =============================
 // PUBLIC — POST /recruiter-view/:token/request-code
-// Emails a 6-digit code to the job's recruiter_email. Rate-limit this route
-// at the infra/middleware level — it's an easy target for spamming an inbox.
+// Rate-limit this route: it's an easy target for spamming an inbox.
 // =============================
 export const requestRecruiterCode = async (req, res) => {
   const { token } = req.params;
@@ -561,17 +522,19 @@ export const requestRecruiterCode = async (req, res) => {
 
   if (insertErr) return res.status(500).json({ message: insertErr.message });
 
-  const { subject, html } = recruiterAccessCodeEmail({ jobTitle: job.title, code });
-  await sendEmail({ to: job.recruiter_email, subject, html });
+  try {
+    const { subject, html } = recruiterAccessCodeEmail({ jobTitle: job.title, code });
+    await sendEmail({ to: job.recruiter_email, subject, html });
+  } catch (e) {
+    console.error("Recruiter code email failed:", e.message);
+    return res.status(502).json({ message: "Couldn't send the code. Please try again." });
+  }
 
   return res.json({ message: "Code sent." });
 };
 
 // =============================
 // PUBLIC — POST /recruiter-view/:token/verify-code
-// Checks the code, marks it used (single-use), and — if valid — returns
-// the applicant list plus a short-lived access token so the page can
-// refresh the list later without asking for a new code every time.
 // =============================
 export const verifyRecruiterCode = async (req, res) => {
   const { token } = req.params;
@@ -619,8 +582,7 @@ export const verifyRecruiterCode = async (req, res) => {
 
   if (appsErr) return res.status(500).json({ message: appsErr.message });
 
-  // Short-lived (1hr) token scoped to this one job — lets the page reload
-  // the list later via getRecruiterApplications without emailing a new code.
+  // 1-hour token scoped to this one job
   const accessToken = jwt.sign({ job_id: job.id, token }, process.env.RECRUITER_JWT_SECRET, { expiresIn: "1h" });
 
   return res.json({ data: { job, applications, access_token: accessToken } });
@@ -628,8 +590,6 @@ export const verifyRecruiterCode = async (req, res) => {
 
 // =============================
 // PUBLIC — GET /recruiter-view/:token/applications
-// Refresh the applicant list using the access_token from verify-code,
-// instead of re-emailing a code every page load.
 // =============================
 export const getRecruiterApplications = async (req, res) => {
   const { token } = req.params;
@@ -662,7 +622,6 @@ export const getRecruiterApplications = async (req, res) => {
 
 // =============================
 // DELETE /applications/:id  — "No, I didn't apply"
-// Only deletes the signed-in user's own unconfirmed external rows.
 // =============================
 export const discardExternalApplication = async (req, res) => {
   const { error, count } = await supabase
