@@ -21,6 +21,7 @@ import messagingAdminDB from "../lib/messagingAdminDB.js";
 import { findOrCreateConversation } from "../lib/conversations.js";
 import { getMissingForApplicant } from "../lib/applicantProfile.js";
 import { sendApplicationEmails } from "../lib/applicationEmails.js";
+import { polishDescription } from "../services/polishDescription.js";
 // Same slug generator as jobs.controller.js (kept here so this file doesn't
 // import from that one, which would be a circular import).
 function generateSlug(title, company, location, shortId) {
@@ -319,6 +320,12 @@ export const submitInformalJob = async (req, res) => {
       return res.status(400).json({ success: false, message: "Agent name and phone are required when posting as an agent" });
     }
 
+    // Tidy the description with AI, after all checks have passed
+    // Skipped when the business already checked the text in the preview
+    const finalDescription = req.body.description_reviewed === true
+      ? cleanDescription
+      : await polishDescription({ title: cleanTitle, location, text: cleanDescription });
+
     const shortId = Math.random().toString(36).slice(2, 8);
     const slug = generateSlug(cleanTitle, "", location, shortId);
 
@@ -330,7 +337,7 @@ export const submitInformalJob = async (req, res) => {
         role_category,
         work_type: "informal",
         job_type: "Full-time",
-        description: cleanDescription,
+        description: finalDescription,
         requirements: [],
         responsibilities: responsibilities || [],
         benefits: benefits || [],
@@ -397,6 +404,31 @@ export const submitInformalJob = async (req, res) => {
   }
 };
 
+// ─── BUSINESS: PREVIEW THE TIDIED DESCRIPTION (nothing is saved) ─────────────
+const PREVIEWS_PER_HOUR = 10;
+const previewUses = new Map(); // resets when the server restarts
+
+export const previewDescription = async (req, res) => {
+  if (!req.businessId) {
+    return res.status(401).json({ success: false, message: "Must be logged in as a business" });
+  }
+  const title = String(req.body?.title ?? "").trim().slice(0, 120);
+  const location = String(req.body?.location ?? "").trim().slice(0, 120);
+  const text = String(req.body?.description ?? "").trim();
+  if (!title || !text) {
+    return res.status(400).json({ success: false, message: "Title and description are required" });
+  }
+
+  const now = Date.now();
+  const recent = (previewUses.get(req.businessId) || []).filter((t) => now - t < 3600000);
+  // Over the limit: show their own words instead of calling the AI again
+  if (recent.length >= PREVIEWS_PER_HOUR) return res.json({ success: true, data: { description: text } });
+  previewUses.set(req.businessId, [...recent, now]);
+
+  const description = await polishDescription({ title, location, text });
+  return res.json({ success: true, data: { description } });
+};
+
 // ─── BUSINESS: EDIT MY INFORMAL JOB ───────────────────────────────────────────
 export const updateInformalJob = async (req, res) => {
   try {
@@ -414,7 +446,7 @@ export const updateInformalJob = async (req, res) => {
       .from("jobs")
       .select(
         "id, work_type, submitted_by_business_id, status, slug, plan, workers_needed, payment_status, " +
-        "starts_at, expires_at, edit_count, agent_liability_accepted, agent_liability_accepted_at"
+        "starts_at, expires_at, edit_count, agent_liability_accepted, agent_liability_accepted_at, description"
       )
       .eq("id", id)
       .maybeSingle();
@@ -485,6 +517,15 @@ export const updateInformalJob = async (req, res) => {
     const existingShortId = existing.slug?.split("-").pop() || Math.random().toString(36).slice(2, 8);
     const slug = generateSlug(cleanTitle, "", location, existingShortId);
 
+    // Only call the AI if the description was actually changed
+    const sameText = (a) => String(a ?? "").replace(/\r/g, "").trim();
+    const finalDescription =
+      sameText(cleanDescription) === sameText(existing.description)
+        ? existing.description
+        : req.body.description_reviewed === true
+        ? cleanDescription
+        : await polishDescription({ title: cleanTitle, location, text: cleanDescription });
+
     const wasApproved = existing.status === "approved";
     const wasRejected = existing.status === "rejected";
     const nowIso = new Date().toISOString();
@@ -495,7 +536,7 @@ export const updateInformalJob = async (req, res) => {
         title: cleanTitle,
         location,
         role_category,
-        description: cleanDescription,
+        description: finalDescription,
         responsibilities: responsibilities || [],
         benefits: benefits || [],
 
