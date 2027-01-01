@@ -883,12 +883,16 @@ const KNOWN_ERRORS = {
     }
 
     // Emails to the candidate AND the business that posted the job
-    await sendApplicationEmails({
-      jobId,
-      applicantId: userId,
-      businessId: target?.submitted_by_business_id,
-      coverLetterText: message,
-    });
+        try {
+      await sendApplicationEmails({
+        jobId,
+        applicantId: userId,
+        businessId: target?.submitted_by_business_id,
+        coverLetterText: message,
+      });
+    } catch (e) {
+      console.error("email failed:", e.message);
+    }
 
     // Message and notify the business (non-fatal)
     try {

@@ -36,6 +36,7 @@ import {
   applyToInformalJob,
   getMyInformalApplications,
   setInformalJobTakenDown,
+  previewDescription, // NEW
 } from "../controllers/informalJobs.controller.js";
 // AI job assistant: an informal business chats to post a job (job 1 free, job 2 paid, job 3 needs verification).
 import {
@@ -71,7 +72,8 @@ router.patch("/applicants/:applicationId/status", business, updateApplicantStatu
 router.post("/applicants/:applicationId/chat", business, openApplicantChat);
 router.get("/analytics", business, getMyInformalJobsAnalytics);
 
-// Informal jobs: submit, edit, delete, take down.
+// Informal jobs: preview, submit, edit, delete, take down.
+router.post("/informal/preview-description", business, previewDescription); // NEW
 router.post("/informal", [requireAuth, requireBusinessAccount, requireCanPostJob], submitInformalJob);
 router.patch("/informal/:id", business, updateInformalJob);
 router.delete("/informal/:id", business, deleteInformalJob);
